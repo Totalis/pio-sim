@@ -5,7 +5,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QCoreApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from pio_sim import theme as T
 from pio_sim.engine import Pattern, Wave
@@ -21,7 +22,16 @@ def app():
 
 
 @pytest.fixture
-def win(app):
+def prompts(monkeypatch):
+    """Answer "discard" to the unsaved-changes prompt (it is modal and would hang the tests)
+    and count how often it was asked."""
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.Discard)
+    return asked
+
+
+@pytest.fixture
+def win(app, prompts):
     w = MainWindow()
     w.show()
     yield w
@@ -196,3 +206,218 @@ def test_pc_row_paints_delay_box_with_instruction_number(win):
     win.session.run_cycles(20)
     win.wave.canvas.fit()
     win.wave.canvas.grab()  # exercises the label-fitting path without error
+
+
+# -- settings stored in the file ------------------------------------------------------------ #
+
+
+def open_file(win, monkeypatch, path, text):
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(path), ""))
+    win._open()
+
+
+def edit(win, text):
+    """Replace the source the way typing does: assembled after the usual pause."""
+    win.editor.setPlainText(text)
+    assert win.asm_timer.isActive()
+    win.asm_timer.stop()
+    win._assemble()
+
+
+def test_file_with_a_syntax_error_still_loads_and_keeps_its_own_settings(win, tmp_path, monkeypatch):
+    win._load_example("SPI master (loopback)")  # settings that must not leak into the next file
+    src = "; @sim out_base=5 out_count=8 tx=[0xCAFE]\n.program mine\n    out pins, 8\n    bogus\n"
+    path = tmp_path / "mine.pio"
+    open_file(win, monkeypatch, path, src)
+    assert not win._last_res.ok and len(win.session.program) == 0
+    assert win.session.config.out_base == 5 and win.session.tx_queue == [0xCAFE]
+    edit(win, src.replace("bogus", "nop"))
+    assert win._last_res.ok and len(win.session.program) == 2
+    win._save()
+    saved = path.read_text(encoding="utf-8")
+    assert "out_base=5 out_count=8" in saved and "tx=[0xCAFE]" in saved and "autopull" not in saved
+
+
+def test_editing_sim_lines_takes_effect_and_survives_save(win, tmp_path):
+    win._load_example("Blink (FIFO-controlled)")
+    edit(win, win.editor.toPlainText().replace("tx=[4]", "tx=[9, 2] out_base=3"))
+    assert win.session.tx_queue == [9, 2] and win.session.config.out_base == 3
+    assert win.tx_queue_edit.text() == "0x9, 0x2" and win.config.out_base.value() == 3
+    win.path = str(tmp_path / "b.pio")
+    win._save()
+    assert "out_base=3" in (tmp_path / "b.pio").read_text() and "tx=[0x9, 0x2]" in win.editor.toPlainText()
+
+
+def test_editing_one_sim_value_keeps_settings_changed_in_the_ui(win):
+    win._load_example("Blink (FIFO-controlled)")
+    win.config.jmp_pin.setValue(7)
+    edit(win, win.editor.toPlainText().replace("tx=[4]", "tx=[5]"))
+    assert win.session.config.jmp_pin == 7 and win.session.tx_queue == [5]
+
+
+def test_saving_straight_after_a_sim_edit_does_not_lose_it(win, tmp_path):
+    win._load_example("Blink (FIFO-controlled)")
+    win.editor.setPlainText(win.editor.toPlainText().replace("tx=[4]", "tx=[9]"))
+    win.path = str(tmp_path / "b.pio")
+    win._save()  # before the assemble timer fires
+    assert "tx=[0x9]" in (tmp_path / "b.pio").read_text()
+
+
+def test_bad_sim_value_is_listed_as_a_problem_and_does_not_break_stepping(win):
+    win._load_source("; @sim set_count=6\nset pins, 1\n")
+    assert any("set_count" in win.problems.item(i).text() for i in range(win.problems.count()))
+    win._step_once()
+    assert win.session.clock == 1
+
+
+def test_editing_code_or_comments_does_not_reset_for_unchanged_settings(win):
+    win._load_source("; @sim out_base=2\nnop\nnop\n")
+    win._step_once()
+    edit(win, "; @sim out_base=2\n; a new comment\nnop\nnop\n")
+    assert win.session.clock == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda w: w.config.out_base.setValue(7),
+        lambda w: w.tx_queue_edit.setText("1, 2, 3"),
+        lambda w: w._toggle_input(9),
+    ],
+)
+def test_setup_changes_count_as_unsaved(win, prompts, tmp_path, change):
+    win._load_source("nop\n")
+    assert not win._is_modified() and not win.windowTitle().startswith("•")
+    change(win)
+    assert win.windowTitle().startswith("•")
+    win._load_example("PWM")
+    assert len(prompts) == 1 and not win._is_modified()
+    change(win)
+    win.path = str(tmp_path / "p.pio")
+    win._save()
+    assert not win._is_modified()
+    win._load_example("PWM")
+    assert len(prompts) == 1
+
+
+def test_source_that_crashed_the_assembler_shows_as_an_error(win):
+    win._load_source("set x, 1\nnop\n")
+    edit(win, "nop\n.\n")
+    assert not win.a_run.isEnabled() and "error" in win.asm_chip.text() and win.editor.diag_lines.get(2) == "error"
+
+
+# -- breakpoints -------------------------------------------------------------------------- #
+
+
+def set_bp(win, line):
+    win.editor.breakpoint_lines.add(line)
+    win._breakpoints_changed()
+
+
+def bp_instructions(win):
+    return [win.session.program.instructions[a].text for a in sorted(win._bp_addrs)]
+
+
+def type_at(win, pos, text, remove=0):
+    c = QTextCursor(win.editor.document())
+    c.setPosition(pos)
+    c.setPosition(pos + remove, QTextCursor.KeepAnchor)
+    c.insertText(text)
+    win._assemble()
+
+
+def test_breakpoint_on_a_stalled_instruction_stops_once(win, app):
+    win._load_source("nop\npull block\nset x, 5\nhere: jmp here\n")
+    set_bp(win, 2)
+    win.speed.setCurrentIndex(win.speed.count() - 1)
+    win._toggle_run(); spin_events(app, 100)
+    assert not win._running and win.session.clock == 1  # stopped on reaching it
+    win._toggle_run(); spin_events(app, 100)
+    assert win._running and win.session.clock > 5  # continuing waits out the stall
+    win.session.push_tx(1); spin_events(app, 100)
+    assert win.session.state.x_register == 5
+    win._stop()
+
+
+def test_breakpoint_stops_again_when_a_stalling_instruction_is_reached_again(win, app):
+    win._load_source("pull block\nnop\n")
+    set_bp(win, 1)
+    win.session.push_tx(1)
+    win.speed.setCurrentIndex(win.speed.count() - 1)
+    win._toggle_run(); spin_events(app, 100)
+    assert not win._running and win.session.clock == 2 and win.session.state.program_counter == 0
+
+
+def test_breakpoint_follows_its_line_as_the_source_is_edited(win):
+    src = "set x, 1\n    set x, 2\nset x, 3\nset x, 4\n"
+    win._load_source(src)
+    set_bp(win, 2)
+    set_bp(win, 3)
+    type_at(win, 0, "nop\n")                           # a line above
+    assert set(win.editor.breakpoint_lines) == {3, 4} and bp_instructions(win) == ["set x, 2", "set x, 3"]
+    pos = win.editor.toPlainText().index("set x, 3")
+    type_at(win, pos, "nop\n")                         # Enter at the very start of the line itself
+    assert bp_instructions(win) == ["set x, 2", "set x, 3"]
+    pos = win.editor.toPlainText().index("set x, 3") + len("set x, 3")
+    type_at(win, pos, "\nnop")                         # Enter at the end of it
+    assert bp_instructions(win) == ["set x, 2", "set x, 3"]
+    type_at(win, 0, "", remove=len("nop\n"))           # remove a line above
+    assert bp_instructions(win) == ["set x, 2", "set x, 3"]
+    pos = win.editor.toPlainText().index("    set x, 2\n")
+    type_at(win, pos, "", remove=len("    set x, 2\n"))  # delete a line with a breakpoint
+    assert bp_instructions(win) == ["set x, 3"]
+
+
+def test_save_keeps_breakpoints_undo_and_spacing(win, tmp_path):
+    src = "set x, 1\n\n\n\nset x, 2\n"
+    win._load_source(src)
+    set_bp(win, 5)
+    type_at(win, 0, "; \U0001f600 emoji\n")
+    win.config.out_base.setValue(4)
+    win.path = str(tmp_path / "c.pio")
+    win._save()
+    assert win.editor.toPlainText() == "; @sim out_base=4\n; \U0001f600 emoji\n" + src
+    assert (tmp_path / "c.pio").read_text(encoding="utf-8") == win.editor.toPlainText()
+    assert bp_instructions(win) == ["set x, 2"] and win.editor.document().isUndoAvailable()
+
+
+def test_breakpoint_set_behaves_like_a_set(win):
+    win._load_source("nop\nnop\n\nnop\n")
+    bp = win.editor.breakpoint_lines
+    for line in (4, 1, 1, 3, 99):  # 3 is blank and 99 does not exist
+        bp.add(line)
+    assert list(bp) == [1, 4] and len(bp) == 2 and 4 in bp and 2 not in bp
+    bp.discard(1)
+    assert set(bp) == {4}
+    bp.clear()
+    assert not bp
+
+
+# -- waveform ----------------------------------------------------------------------------- #
+
+
+def test_waveform_history_does_not_change_when_the_pin_changes_direction(win):
+    win._load_source("set pindirs, 1\nset pins, 1 [5]\nset pins, 0 [5]\nset pindirs, 0 [5]\n")
+    runs = win.wave.canvas.pin_runs
+    for _ in range(19):
+        win._step_once()
+    s = win.session
+    assert not s.state.pin_directions & 1  # an input now, but it was an output that pulsed high
+    expected = [(1, 13, [(0, 0), (1, 1), (7, 0)]), (0, 19, [(13, 0)])]
+    assert runs(s, 0, 0, len(s.trace)) == expected
+    win._step_once()  # back to output
+    assert s.state.pin_directions & 1
+    assert runs(s, 0, 0, len(s.trace))[:2] == expected
+    win.wave.canvas.grab()
+
+
+def test_waveform_shows_external_level_while_pin_is_an_input(win):
+    win._load_source("set pindirs, 0 [3]\nset pindirs, 1 [3]\n")
+    win._toggle_input(0)
+    for _ in range(8):
+        win._step_once()
+    s = win.session
+    # cycle 0 runs "set pindirs, 0", so the pin is an input reading the external 1 until cycle 4
+    assert win.wave.canvas.pin_runs(s, 0, 0, 8) == [(0, 4, [(0, 1)]), (1, 8, [(4, 0)])]
+    assert win.wave.canvas.pin_runs(s, 0, 0, 8, stride=2) == [(0, 4, [(0, 1)]), (1, 8, [(4, 0)])]

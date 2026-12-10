@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from typing import Callable, List, Optional, Set
+from typing import Callable, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QPainter, QPainterPath, QPen
@@ -192,10 +192,8 @@ class WaveCanvas(QWidget):
                 p.fillRect(QRectF(plot_l, top, w - plot_l, self.row_h), T.qc("#ffffff", 6))
             if name == "PC":
                 self._draw_pc(p, tr, i0, i1, stride, top)
-            elif self._is_input(s, int(name[4:])):
-                self._draw_input_pin(p, s, int(name[4:]), top)
             else:
-                self._draw_pin(p, tr, int(name[4:]), i0, i1, stride, top)
+                self._draw_pin(p, s, int(name[4:]), i0, i1, stride, top)
         p.restore()
 
         # row labels (outside the clip)
@@ -203,17 +201,20 @@ class WaveCanvas(QWidget):
         for row, name in enumerate(rows):
             top = y + row * self.row_h
             cur = tr[min(max(hover_i, 0), len(tr) - 1)] if tr else None
+            past = cur if hover_t is not None and 0 <= hover_i and hover_clock < s.clock else None
             if name == "PC":
                 val = f"{cur.pc if cur else s.state.program_counter}"
                 col = T.AMBER
             else:
                 n = int(name[4:])
-                if self._is_input(s, n):
-                    val = str(s.input_at(n, hover_clock))
-                    col = T.BLUE
+                is_out = ((past.dirs if past else s.state.pin_directions) >> n) & 1
+                if past:
+                    val = str((past.pins >> n) & 1)
+                elif is_out:
+                    val = str((s.pin_view()[0] >> n) & 1)
                 else:
-                    val = str(((cur.pins if cur else s.state.pin_values) >> n) & 1)
-                    col = T.GREEN
+                    val = str(s.input_at(n, hover_clock))
+                col = T.GREEN if is_out else T.BLUE
             p.setPen(T.qc(col))
             p.drawText(QRectF(10, top, LABEL_W - 44, self.row_h), Qt.AlignVCenter | Qt.AlignLeft, name)
             p.setPen(T.qc(T.TEXT))
@@ -239,87 +240,67 @@ class WaveCanvas(QWidget):
             p.drawText(QPointF(plot_l + 8, h - 8), f"zoomed out: showing every {stride}th step (narrow pulses may be hidden)")
 
     @staticmethod
-    def _is_input(s: Session, pin: int) -> bool:
-        return not (s.state.pin_directions >> pin) & 1
+    def pin_runs(s: Session, pin: int, i0: int, i1: int, stride: int = 1) -> List[Tuple[int, int, list]]:
+        """The pin's history over trace entries [i0, i1), split wherever its direction changes.
 
-    def _draw_input_pin(self, p: QPainter, s: Session, pin: int, top: float):
-        """External level from the input timeline (exact edges, even inside delays),
-        plus a dashed 'pending' stub past the now-marker showing the level the next
-        instruction will see."""
+        Each run is (is_output, end_clock, [(clock, level), ...]): the level at the start of the
+        run and at every change within it. A past run depends only on the trace, never on what
+        the pin is doing now."""
+        tr, runs = s.trace, []
+        idx = range(i0, i1, stride)
+        k = 0
+        while k < len(idx):
+            first = tr[idx[k]]
+            is_out = (first.dirs >> pin) & 1
+            edges = [(first.clock, (first.pins >> pin) & 1)]
+            while k < len(idx) and (tr[idx[k]].dirs >> pin) & 1 == is_out:
+                e = tr[idx[k]]
+                level = (e.pins >> pin) & 1
+                if level != edges[-1][1]:
+                    edges.append((e.clock, level))
+                k += 1
+            end = tr[idx[k]].clock if k < len(idx) else tr[i1 - 1].clock + 1
+            if not is_out and stride > 1:  # zoomed out: the input timeline still has every edge
+                edges = s.input_edges(pin, first.clock, end - 1)
+            runs.append((is_out, end, edges))
+        return runs
+
+    def _draw_pin(self, p: QPainter, s: Session, pin: int, i0: int, i1: int, stride: int, top: float):
+        """The pin's level, green while it was an output and blue while it was an input, plus a
+        dashed 'pending' stub past the now-marker showing what the next instruction would see
+        on an input."""
         hi_y, lo_y = top + 7, top + self.row_h - 7
-        now = s.clock
-        ta = max(0, int(self.t0))
-        tb = min(now, int(self.t0 + self.span()) + 1)
-        col = T.BLUE
-        if tb >= ta:
-            edges = s.input_edges(pin, ta, tb)
-            yy = hi_y if edges[0][1] else lo_y
-            x0 = self.x_of(edges[0][0])
+        y_of = lambda level: hi_y if level else lo_y
+        y_prev = None  # where the previous run left off
+        for is_out, end, edges in self.pin_runs(s, pin, i0, i1, stride):
+            x, yy = self.x_of(edges[0][0]), y_of(edges[0][1])
             path, fill = QPainterPath(), QPainterPath()
-            path.moveTo(x0, yy)
-            fill.moveTo(x0, lo_y)
-            fill.lineTo(x0, yy)
-            for t, lvl in edges[1:]:
-                x, yn = self.x_of(t), (hi_y if lvl else lo_y)
-                path.lineTo(x, yy)
-                path.lineTo(x, yn)
-                fill.lineTo(x, yy)
-                fill.lineTo(x, yn)
+            path.moveTo(x, yy if y_prev is None else y_prev)
+            path.lineTo(x, yy)
+            fill.moveTo(x, lo_y)
+            fill.lineTo(x, yy)
+            for t, level in edges[1:]:
+                x, yn = self.x_of(t), y_of(level)
+                for sub in (path, fill):
+                    sub.lineTo(x, yy)
+                    sub.lineTo(x, yn)
                 yy = yn
-            xe = self.x_of(tb)
+            xe = self.x_of(end)
             path.lineTo(xe, yy)
             fill.lineTo(xe, yy)
             fill.lineTo(xe, lo_y)
             fill.closeSubpath()
+            col = T.GREEN if is_out else T.BLUE
             p.fillPath(fill, T.qc(col, 36))
             p.setPen(QPen(T.qc(col), 1.7, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
             p.setBrush(Qt.NoBrush)
             p.drawPath(path)
-        if now >= self.t0:
-            y = hi_y if s.input_at(pin, now) else lo_y
-            xs = self.x_of(now)
-            p.setPen(QPen(T.qc(col, 210), 1.7, Qt.DashLine))
+            y_prev = yy
+        now = s.clock
+        if not (s.state.pin_directions >> pin) & 1 and now >= self.t0:
+            y, xs = y_of(s.input_at(pin, now)), self.x_of(now)
+            p.setPen(QPen(T.qc(T.BLUE, 210), 1.7, Qt.DashLine))
             p.drawLine(QPointF(xs, y), QPointF(xs + 36, y))
-
-    def _draw_pin(self, p: QPainter, tr, pin: int, i0: int, i1: int, stride: int, top: float):
-        hi_y, lo_y = top + 7, top + self.row_h - 7
-        path = QPainterPath()
-        fill = QPainterPath()
-        started = False
-        last_level = None
-        last_dir = 0
-        x_prev = 0.0
-        for i in range(i0, i1, stride):
-            e = tr[i]
-            level = (e.pins >> pin) & 1
-            last_dir = (e.dirs >> pin) & 1
-            x = self.x_of(e.clock)
-            yy = hi_y if level else lo_y
-            if not started:
-                path.moveTo(x, yy)
-                fill.moveTo(x, lo_y)
-                fill.lineTo(x, yy)
-                started = True
-            elif level != last_level:
-                yp = hi_y if last_level else lo_y
-                path.lineTo(x, yp)
-                path.lineTo(x, yy)
-                fill.lineTo(x, yp)
-                fill.lineTo(x, yy)
-            last_level = level
-            x_prev = self.x_of(e.clock + e.cycles)
-        if not started:
-            return
-        yy = hi_y if last_level else lo_y
-        path.lineTo(x_prev, yy)
-        fill.lineTo(x_prev, yy)
-        fill.lineTo(x_prev, lo_y)
-        fill.closeSubpath()
-        col = T.GREEN if last_dir else T.BLUE
-        p.fillPath(fill, T.qc(col, 36))
-        p.setPen(QPen(T.qc(col), 1.7, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(path)
 
     def _draw_pc(self, p: QPainter, tr, i0: int, i1: int, stride: int, top: float):
         if stride > 1:

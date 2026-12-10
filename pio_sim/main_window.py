@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from dataclasses import replace
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import QElapsedTimer, QSize, Qt, QTimer
@@ -38,7 +39,7 @@ from .dialogs import ClockDialog, PatternDialog
 from .editor import CodeEditor
 from .engine import FIFO_DEPTH, Pattern, Session, SMConfig, Wave
 from .examples import DEFAULT_EXAMPLE, EXAMPLES
-from .pioasm import assemble
+from .pioasm import Program, assemble
 from .tables import ListingTable, TraceView
 from .waveform import WaveformView
 from .widgets import Card, ConfigPanel, FifoView, PinGrid, RegistersCard, dim_label, mono_label
@@ -66,7 +67,7 @@ autopull/autopush) shows as one stall cycle per row.</p>
 <ul>
 <li>IRQ, WAIT IRQ, MOV bit-reverse, MOV to PINDIRS/EXEC, MOV STATUS and OUT EXEC are not supported;
 the simulation halts and tells you where.</li>
-<li>IN/WAIT/JMP PIN/MOV PINS use absolute GPIO numbers (no IN base, no pin-set wrapping past GPIO31).</li>
+<li>IN, WAIT, JMP PIN and MOV from PINS use absolute GPIO numbers (no IN base, no pin-set wrapping past GPIO31).</li>
 <li><code>.wrap</code> after instruction 0 in a multi-instruction program is treated as end-of-program.</li>
 <li>Input pins are sampled once per instruction, so a clock that changes inside a long delay is
 seen at the next instruction boundary.</li>
@@ -106,6 +107,9 @@ class MainWindow(QMainWindow):
         self._bp_addrs: set = set()
         self._rx_shown = 0
         self._last_res = None
+        self._sim_directives: Dict[str, str] = {}  # the @sim settings as last read from the source
+        self._sim_problems: List[str] = []
+        self._saved_header = ""  # the setup as last loaded or saved, to spot unsaved changes
         self._elapsed = QElapsedTimer()
 
         res = assemble(EXAMPLES[DEFAULT_EXAMPLE])
@@ -411,6 +415,8 @@ class MainWindow(QMainWindow):
         self.editor.breakpoint_lines.clear()
         res = assemble(text)
         self._apply_result(res, load_sim=True)
+        self._saved_header = simfile.format_header(self._current_setup())
+        self._update_title()
 
     def _text_changed(self):
         if self._loading:
@@ -424,31 +430,29 @@ class MainWindow(QMainWindow):
 
     def _apply_result(self, res, load_sim: bool):
         self._last_res = res
-        if res.ok:
-            prog = res.program
-            cur = self.session.program
-            same = (
-                cur.opcodes == prog.opcodes
-                and (cur.wrap_target, cur.wrap_top) == (prog.wrap_target, prog.wrap_top)
-                and cur.side_set == prog.side_set
-            )
-            if load_sim:
-                setup, probs = simfile.parse(res.sim_directives)
-                self.setup = setup
-                self.session.config = setup.config
-                self.session.tx_queue = list(setup.tx)
-                self.session.load_inputs(setup.static_inputs, setup.drivers)
-                self.config.load(setup.config)
-                self._lock_queue_edit(", ".join(f"0x{w:X}" for w in setup.tx))
-                self.session.set_program(prog)
+        if load_sim:
+            # A file's settings apply even if its code has errors. Otherwise the previous file's
+            # settings would still be in force and the next Save would write them into this one.
+            setup, self._sim_problems = simfile.parse(res.sim_directives)
+            self._sim_directives = dict(res.sim_directives)
+            self.setup = setup
+            self._use_setup(setup)
+            self._lock_queue_edit(setup.tx)
+            self.session.set_program(res.program if res.ok else Program())
+            self._reset_views()
+        else:
+            setup_changed = self._apply_sim_edits(res.sim_directives)
+            if res.ok and not self._same_code(res.program):
+                self.session.set_program(res.program)
                 self._reset_views()
-                for pr in probs:
-                    self.status_msg.setText(pr)
-            elif same:
-                self.session.program = prog
             else:
-                self.session.set_program(prog)
-                self._reset_views()
+                if res.ok:
+                    self.session.program = res.program
+                if setup_changed:
+                    self.session.reset()
+                    self._reset_views()
+        if res.ok or load_sim:
+            prog = self.session.program
             self.listing.load(prog)
             self.editor.set_valid_lines(prog.line_to_addr().keys())
             self.editor.set_addr_map({i.line: i.addr for i in prog.instructions})
@@ -456,6 +460,33 @@ class MainWindow(QMainWindow):
         self._update_problems()
         self._set_controls_enabled(res.ok)
         self._refresh()
+
+    def _same_code(self, prog: Program) -> bool:
+        cur = self.session.program
+        return (
+            cur.opcodes == prog.opcodes
+            and (cur.wrap_target, cur.wrap_top) == (prog.wrap_target, prog.wrap_top)
+            and cur.side_set == prog.side_set
+        )
+
+    def _use_setup(self, setup: simfile.SimSetup):
+        self.session.config = setup.config
+        self.session.load_inputs(setup.static_inputs, setup.drivers)
+        self.config.load(setup.config)
+
+    def _apply_sim_edits(self, directives: Dict[str, str]) -> bool:
+        """Apply ``@sim`` settings just edited in the source. Returns True if they change the
+        state machine or its inputs, in which case the caller resets the simulation."""
+        old, self._sim_directives = self._sim_directives, dict(directives)
+        before, after = self._current_setup(), self._current_setup()
+        self._sim_problems = simfile.apply_changes(after, old, directives)
+        if after.tx != before.tx:
+            self._lock_queue_edit(after.tx)
+            after.tx = before.tx
+        if after == before:
+            return False
+        self._use_setup(after)
+        return True
 
     def _reset_views(self):
         self.wave.reset(self._mapped_mask())
@@ -476,6 +507,7 @@ class MainWindow(QMainWindow):
         self.problems.clear()
         diag: Dict[int, str] = {}
         items = [(d.line, d.severity, d.message) for d in res.diagnostics]
+        items += [(0, "warning", m) for m in self._sim_problems]
         if res.ok:
             items += [(ln, "warning", m) for ln, m in self.session.config_warnings()]
         for line, sev, msg in items:
@@ -569,8 +601,12 @@ class MainWindow(QMainWindow):
         s = self.session
         if self._stop_clock is not None and s.clock >= self._stop_clock:
             return "done"
-        if not self._skip_bp_once and s.delay_left == 0 and s.state.program_counter in self._bp_addrs:
-            return "breakpoint"
+        pc = s.state.program_counter
+        if not self._skip_bp_once and s.delay_left == 0 and pc in self._bp_addrs:
+            # Stop on reaching the instruction, not again on every cycle it spends stalled.
+            last = s.trace[-1] if s.trace else None
+            if not (last and last.stalled and last.pc == pc):
+                return "breakpoint"
         self._skip_bp_once = False
         if not s.step():
             return "halted"
@@ -659,7 +695,8 @@ class MainWindow(QMainWindow):
             self.tx_entry.clear()
         self._refresh()
 
-    def _lock_queue_edit(self, text: str):
+    def _lock_queue_edit(self, words: List[int]):
+        text = ", ".join(f"0x{w:X}" for w in words)
         self.tx_queue_edit.blockSignals(True)
         self.tx_queue_edit.setText(text)
         self.tx_queue_edit.blockSignals(False)
@@ -679,6 +716,7 @@ class MainWindow(QMainWindow):
             self.session.tx_queue = words
             self.setup.tx = words
         self._refresh_queue_label()
+        self._update_title()
 
     def _refresh_queue_label(self):
         n = len(self.session.tx_queue)
@@ -726,8 +764,15 @@ class MainWindow(QMainWindow):
         self._refresh()
 
     # -------------------------------------------------------------------- files --
+    def _is_modified(self) -> bool:
+        """Unsaved changes to the source, or to the setup that Save stores in its header?"""
+        return (
+            self.editor.document().isModified()
+            or simfile.format_header(self._current_setup()) != self._saved_header
+        )
+
     def _confirm_discard(self) -> bool:
-        if not self.editor.document().isModified():
+        if not self._is_modified():
             return True
         r = QMessageBox.question(
             self, "Unsaved changes", "Discard unsaved changes?", QMessageBox.Discard | QMessageBox.Cancel
@@ -750,7 +795,7 @@ class MainWindow(QMainWindow):
 
     def _current_setup(self) -> simfile.SimSetup:
         s = self.session
-        return simfile.SimSetup(s.config, list(s.tx_queue), dict(s.drivers), s.input_levels)
+        return simfile.SimSetup(replace(s.config), list(s.tx_queue), dict(s.drivers), s.input_levels)
 
     def _save(self, as_new: bool = False):
         path = self.path
@@ -760,7 +805,11 @@ class MainWindow(QMainWindow):
             )
             if not path:
                 return
-        text = simfile.replace_header(self.editor.toPlainText(), simfile.format_header(self._current_setup()))
+        if self.asm_timer.isActive():  # @sim edits not picked up yet: don't overwrite them
+            self.asm_timer.stop()
+            self._assemble()
+        header = simfile.format_header(self._current_setup())
+        text = simfile.replace_header(self.editor.toPlainText(), header)
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
@@ -768,17 +817,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Save failed", str(e))
             return
         if text != self.editor.toPlainText():
-            bar = self.editor.verticalScrollBar().value()
-            cur = self.editor.textCursor().position()
             self._loading = True
-            self.editor.setPlainText(text)
+            self.editor.replace_text(text)
             self._loading = False
-            c = self.editor.textCursor()
-            c.setPosition(min(cur, len(text)))
-            self.editor.setTextCursor(c)
-            self.editor.verticalScrollBar().setValue(bar)
             self._assemble()
         self.editor.document().setModified(False)
+        self._saved_header = header
         self.path = path
         self.file_label.setText(os.path.basename(path))
         self._update_title()
@@ -808,7 +852,7 @@ class MainWindow(QMainWindow):
 
     def _update_title(self):
         name = os.path.basename(self.path) if self.path else self.file_label.text()
-        mod = "•" if self.editor.document().isModified() else ""
+        mod = "•" if self._is_modified() else ""
         self.setWindowTitle(f"{mod}{name} — PIO Simulator")
 
     def closeEvent(self, e):
@@ -935,6 +979,7 @@ class MainWindow(QMainWindow):
         self.wave.refresh()
         self.trace.refresh()
         self._refresh_pins()
+        self._update_title()
 
 
 def main(argv: Optional[List[str]] = None):

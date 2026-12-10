@@ -10,6 +10,8 @@ Things handled here rather than by the library:
   * side-set (so ``.side_set N opt`` and ``pindirs`` work) -- the opcode handed to
     the library has its side-set bits cleared and the session applies them;
   * external pin drivers (static levels and square-wave clocks);
+  * the output latch: what OUT/SET/MOV/side-set last wrote to each pin, kept apart from the
+    level on the pin so that it survives while the pin is an input (open-drain buses);
   * a TX feed queue / RX drain log;
   * detection of instructions the library does not implement (IRQ, ...), which
     halt the simulation with an explanation instead of silently misbehaving.
@@ -136,6 +138,7 @@ class Snapshot(NamedTuple):
     rx_len: int  # length of rx_log at this point
     delay_left: int = 0  # delay cycles still to run for the instruction just executed
     delay_total: int = 0
+    latch: int = 0  # output value last written to each pin, whatever its direction
 
 
 class TraceEntry(NamedTuple):
@@ -197,6 +200,11 @@ def pin_mask(base: int, count: int) -> int:
     if count <= 0:
         return 0
     return (((1 << count) - 1) << base) & MASK32
+
+
+def merge_pins(latch: int, dirs: int, inputs: int) -> int:
+    """Levels on the pins: outputs show the latch, inputs show the external level."""
+    return ((latch & dirs) | (inputs & ~dirs)) & MASK32
 
 
 def _never(_opcode: int, _state: pioemu.State) -> bool:
@@ -377,9 +385,8 @@ class Session:
 
     def pin_view(self) -> Tuple[int, int]:
         """(values, directions) as the pins would read right now."""
-        s = self.state
-        v = (s.pin_values & s.pin_directions) | (self.effective_inputs() & ~s.pin_directions)
-        return v & MASK32, s.pin_directions
+        dirs = self.state.pin_directions
+        return merge_pins(self.history[-1].latch, dirs, self.effective_inputs()), dirs
 
     # -- editing the live state (paused) ----------------------------------- #
     def _replace_top(self, **changes):
@@ -427,18 +434,18 @@ class Session:
             self._modify_state(output_shift_register=pioemu.ShiftRegister(value, cur.counter))
 
     # -- stepping ----------------------------------------------------------- #
-    def _prepare(self, state: pioemu.State, tx_pos: int) -> Tuple[pioemu.State, int]:
+    def _prepare(self, top: Snapshot) -> Tuple[pioemu.State, int]:
         """Feed TX queue and apply external pin levels before an instruction."""
+        state, tx_pos = top.state, top.tx_pos
         if self.auto_feed and tx_pos < len(self.tx_queue) and len(state.transmit_fifo) < FIFO_DEPTH:
             fifo = deque(state.transmit_fifo)
             while tx_pos < len(self.tx_queue) and len(fifo) < FIFO_DEPTH:
                 fifo.append(self.tx_queue[tx_pos] & MASK32)
                 tx_pos += 1
             state = replace(state, transmit_fifo=fifo)
-        inputs = self.effective_inputs(state.clock)
-        values = (state.pin_values & state.pin_directions) | (inputs & ~state.pin_directions)
+        values = merge_pins(top.latch, state.pin_directions, self.effective_inputs(state.clock))
         if values != state.pin_values:
-            state = replace(state, pin_values=values & MASK32)
+            state = replace(state, pin_values=values)
         return state, tx_pos
 
     def _halt(self, reason: str) -> bool:
@@ -462,7 +469,7 @@ class Session:
         if reason:
             return self._halt(f"{reason} (instruction {pc}: {ins.text})")
 
-        state, tx_pos = self._prepare(top.state, top.tx_pos)
+        state, tx_pos = self._prepare(top)
         c = self.config
         gen = pioemu.emulate(
             self._exec_opcodes,
@@ -489,7 +496,10 @@ class Session:
         except IndexError:
             return self._halt("PC ran past the end of the program")
 
-        after = self._apply_side_set(after, ins.opcode)
+        latch = self._latch_after(top.latch, ins.opcode, before, after)
+        after, latch = self._apply_side_set(after, latch, ins.opcode)
+        inputs = self.effective_inputs(before.clock)
+        after = replace(after, pin_values=merge_pins(latch, after.pin_directions, inputs))
         # The library folds the delay into one step; split it back out so each delay cycle
         # is visible on its own: the instruction occupies one cycle, the delay follows.
         delay = max(0, after.clock - before.clock - 1)
@@ -516,13 +526,13 @@ class Session:
                 delay_total=delay,
             )
         )
-        self.history.append(Snapshot(after, tx_pos, rx_len, delay, delay))
+        self.history.append(Snapshot(after, tx_pos, rx_len, delay, delay, latch))
         self._trim_history()
         return True
 
     def _step_delay(self, top: Snapshot) -> bool:
         """One idle cycle of the previous instruction's [delay]."""
-        st, tx_pos = self._prepare(top.state, top.tx_pos)  # inputs as they are during this cycle
+        st, tx_pos = self._prepare(top)  # inputs as they are during this cycle
         k = top.delay_total - top.delay_left + 1
         self.trace.append(
             TraceEntry(
@@ -539,7 +549,9 @@ class Session:
             )
         )
         self.history.append(
-            Snapshot(replace(st, clock=st.clock + 1), tx_pos, top.rx_len, top.delay_left - 1, top.delay_total)
+            Snapshot(
+                replace(st, clock=st.clock + 1), tx_pos, top.rx_len, top.delay_left - 1, top.delay_total, top.latch
+            )
         )
         self._trim_history()
         return True
@@ -568,19 +580,38 @@ class Session:
             del self.trace[:drop]
             self.trimmed += drop
 
-    def _apply_side_set(self, state: pioemu.State, opcode: int) -> pioemu.State:
+    def _latch_after(self, latch: int, opcode: int, before: pioemu.State, after: pioemu.State) -> int:
+        """The output latch once this instruction has written its pins (side-set not included).
+
+        ``pioemu`` has a single pin_values word, so its result mixes written and sampled bits;
+        only the bits this instruction actually writes are taken from it."""
+        major, dest, c = (opcode >> 13) & 7, (opcode >> 5) & 7, self.config
+        if dest != 0 or major not in (3, 5, 7):  # not OUT / MOV / SET to PINS
+            return latch
+        if major == 5:  # the library writes MOV PINS to GPIO0..31; hardware uses the OUT mapping
+            return update_bits_32(latch, after.pin_values, c.out_base, c.out_count)
+        if major == 3:
+            if c.autopull and before.output_shift_register.counter >= c.pull_threshold:
+                return latch  # stalled waiting for autopull: nothing was written
+            mask = pin_mask(c.out_base, c.out_count)
+        else:
+            mask = pin_mask(c.set_base, c.set_count)
+        return (latch & ~mask) | (after.pin_values & mask)
+
+    def _apply_side_set(self, state: pioemu.State, latch: int, opcode: int) -> Tuple[pioemu.State, int]:
+        """Apply side-set to the pin directions or the output latch; returns (state, latch)."""
         ss = self.program.side_set
         if not ss.count:
-            return state
+            return state, latch
         fld = (opcode >> (8 + ss.delay_bits)) & ((1 << ss.field_bits) - 1)
         if ss.optional:
             if not (fld >> ss.count) & 1:
-                return state
+                return state, latch
             fld &= (1 << ss.count) - 1
         base = self.config.sideset_base
         if ss.pindirs:
-            return replace(state, pin_directions=update_bits_32(state.pin_directions, fld, base, ss.count))
-        return replace(state, pin_values=update_bits_32(state.pin_values, fld, base, ss.count))
+            return replace(state, pin_directions=update_bits_32(state.pin_directions, fld, base, ss.count)), latch
+        return state, update_bits_32(latch, fld, base, ss.count)
 
     def _was_stalled(self, opcode: int, before: pioemu.State, after: pioemu.State) -> bool:
         major = (opcode >> 13) & 7

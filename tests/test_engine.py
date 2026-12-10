@@ -286,3 +286,94 @@ def test_reset_keeps_current_inputs_as_baseline():
     s.set_input(7, 1)
     s.reset()
     assert s.pin_view()[0] >> 7 & 1 == 1 and s.input_levels == 1 << 7
+
+
+# -- output latch: what the program wrote to a pin survives while the pin is an input -------- #
+
+
+def pin0(s):
+    """[(direction, level)] of GPIO0 for every cycle so far."""
+    return [(t.dirs & 1, t.pins & 1) for t in s.trace]
+
+
+def test_open_drain_drives_low_again_after_release():
+    s = make("set pins, 0\nset pindirs, 0\nnop\nset pindirs, 1\nnop", set_count=1)
+    s.set_input(0, 1)  # external pull-up
+    s.run_cycles(5)
+    assert pin0(s) == [(1, 0), (0, 1), (0, 1), (1, 0), (1, 0)]
+
+
+def test_open_drain_with_side_set_pindirs():
+    s = make(".side_set 1 pindirs\nset pins, 0 side 0\nnop side 1\nnop side 0 [1]\nnop side 1", outputs_init=False)
+    s.set_input(0, 1)
+    s.run_cycles(5)
+    assert pin0(s) == [(0, 1), (1, 0), (0, 1), (0, 1), (1, 0)]
+
+
+def test_value_written_while_input_appears_once_the_pin_is_an_output():
+    for write in ("set pins, 1", "mov pins, ~null", ".word 0x6001"):  # 0x6001 = out pins, 1
+        s = make(f"{write}\nnop\nset pindirs, 1\nnop", outputs_init=False, init_osr=1)
+        s.run_cycles(4)
+        assert pin0(s) == [(0, 0), (0, 0), (1, 1), (1, 1)], write
+    s = make(".side_set 1\nnop side 1\nset pindirs, 1 side 1", outputs_init=False)
+    s.run_cycles(2)
+    assert pin0(s) == [(0, 0), (1, 1)]
+
+
+def test_stalled_out_does_not_latch_the_input_level():
+    s = make("out pins, 1\nset pindirs, 1\nnop", outputs_init=False, autopull=True)
+    s.set_input(0, 1)
+    s.run_cycles(3)  # stalled on an empty FIFO with the pin externally high
+    s.push_tx(0)
+    s.run_cycles(4)
+    assert pin0(s)[-1] == (1, 0)
+
+
+def test_step_back_restores_the_latch():
+    s = make("set pins, 1\nset pins, 0\nnop", outputs_init=False)
+    s.run_cycles(2)
+    assert s.history[-1].latch & 1 == 0
+    s.step_back()
+    assert s.history[-1].latch & 1 == 1
+
+
+def test_mov_pins_uses_the_out_mapping():
+    s = make("set x, 31\nmov pins, x\nnop", out_base=8, out_count=2)
+    s.run_cycles(3)
+    assert [t.pins for t in s.trace] == [0, 0x300, 0x300]
+
+
+# -- @sim header ------------------------------------------------------------------------- #
+
+
+def test_sim_values_out_of_range_are_reported_and_ignored():
+    from pio_sim import simfile
+    bad = {"set_count": "6", "pull_threshold": "0", "push_threshold": "64", "out_base": "-1",
+           "jmp_pin": "32", "start_pc": "99", "to_dict": "1", "drive40": "clock:8"}
+    setup, problems = simfile.parse(bad)
+    assert setup == simfile.SimSetup() and len(problems) == len(bad)
+
+
+def test_apply_changes_touches_only_what_was_edited():
+    from pio_sim import simfile
+    setup = simfile.SimSetup(SMConfig(out_base=5, jmp_pin=9), tx=[1], drivers={3: Wave(8)})
+    old = {"out_base": "2", "tx": "[1]", "drive3": "clock:8"}
+    problems = simfile.apply_changes(setup, old, {"out_base": "2", "tx": "[7, 8]", "set_count": "oops"})
+    assert setup.tx == [7, 8] and setup.drivers == {}  # edited; removed
+    assert setup.config == SMConfig(out_base=5, jmp_pin=9)  # unedited or unparsable: left alone
+    assert len(problems) == 1
+
+
+def test_negative_tx_word_round_trips():
+    from pio_sim import simfile
+    setup, _ = simfile.parse({"tx": "[-1]"})
+    assert setup.tx == [0xFFFFFFFF] and "tx=[0xFFFFFFFF]" in simfile.format_header(setup)
+
+
+def test_replace_header_leaves_the_rest_of_the_source_alone():
+    from pio_sim.simfile import replace_header
+    body = "\n; mine\n\n\n\nnop ; note\n\n\n\nset x, 1\n"
+    once = replace_header(body, "; @sim out_base=1")
+    assert once == "; @sim out_base=1\n" + body
+    assert replace_header(once, "; @sim out_base=2") == "; @sim out_base=2\n" + body
+    assert replace_header(once, "") == body

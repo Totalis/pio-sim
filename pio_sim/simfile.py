@@ -10,10 +10,10 @@ Example::
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from dataclasses import dataclass, field, fields
+from typing import Dict, List, Optional, Tuple
 
-from .engine import Pattern, SMConfig, Wave
+from .engine import MASK32, Pattern, SMConfig, Wave
 
 
 @dataclass
@@ -59,30 +59,84 @@ def format_driver(d) -> str:
     return s + (f":{d.idle}" if d.idle != 1 else "")
 
 
+# Allowed values of the integer SMConfig settings (init_* registers take any 32-bit value).
+_RANGES = {
+    "out_base": (0, 31),
+    "out_count": (0, 32),
+    "set_base": (0, 31),
+    "set_count": (0, 5),
+    "sideset_base": (0, 31),
+    "jmp_pin": (0, 31),
+    "push_threshold": (1, 32),
+    "pull_threshold": (1, 32),
+    "start_pc": (0, 31),
+}
+_CONFIG_KEYS = {f.name for f in fields(SMConfig)}
+_DRIVE_KEY = re.compile(r"drive(\d+)")
+
+
+def _set_key(setup: SimSetup, key: str, val: str) -> Optional[str]:
+    """Apply one ``key=value``. Returns a problem message (leaving ``setup`` alone) if it is bad."""
+    try:
+        drive = _DRIVE_KEY.fullmatch(key)
+        if key == "tx":
+            setup.tx = [_to_int(x) & MASK32 for x in val.strip("[]").split(",") if x.strip()]
+        elif key == "inputs":
+            setup.static_inputs = _to_int(val) & MASK32
+        elif drive:
+            pin = int(drive.group(1))
+            if not 0 <= pin <= 31:
+                raise ValueError("pin must be 0..31")
+            setup.drivers[pin] = parse_driver(val)
+        elif key in _CONFIG_KEYS:
+            if isinstance(getattr(setup.config, key), bool):
+                v = _to_bool(val)
+            elif key in _RANGES:
+                v = _to_int(val)
+                lo, hi = _RANGES[key]
+                if not lo <= v <= hi:
+                    raise ValueError(f"must be {lo}..{hi}")
+            else:
+                v = _to_int(val) & MASK32
+            setattr(setup.config, key, v)
+        else:
+            return f"@sim: unknown key '{key}'"
+    except (ValueError, IndexError) as e:
+        return f"@sim {key}={val}: {e}"
+    return None
+
+
+def _clear_key(setup: SimSetup, key: str):
+    """Put one setting back to its default."""
+    drive = _DRIVE_KEY.fullmatch(key)
+    if key == "tx":
+        setup.tx = []
+    elif key == "inputs":
+        setup.static_inputs = 0
+    elif drive:
+        setup.drivers.pop(int(drive.group(1)), None)
+    elif key in _CONFIG_KEYS:
+        setattr(setup.config, key, getattr(SMConfig(), key))
+
+
 def parse(directives: Dict[str, str]) -> Tuple[SimSetup, List[str]]:
     """Build a SimSetup from assembler-collected directives; returns (setup, problems)."""
     setup = SimSetup()
-    problems: List[str] = []
-    cfg = setup.config
-    for key, val in directives.items():
-        try:
-            if key == "tx":
-                setup.tx = [_to_int(x) for x in val.strip("[]").split(",") if x.strip()]
-            elif key == "inputs":
-                setup.static_inputs = _to_int(val)
-            elif re.fullmatch(r"drive\d+", key):
-                pin = int(key[5:])
-                if not 0 <= pin <= 31:
-                    raise ValueError("pin must be 0..31")
-                setup.drivers[pin] = parse_driver(val)
-            elif hasattr(cfg, key):
-                cur = getattr(cfg, key)
-                setattr(cfg, key, _to_bool(val) if isinstance(cur, bool) else _to_int(val))
-            else:
-                problems.append(f"@sim: unknown key '{key}'")
-        except (ValueError, IndexError) as e:
-            problems.append(f"@sim {key}={val}: {e}")
-    return setup, problems
+    problems = [_set_key(setup, key, val) for key, val in directives.items()]
+    return setup, [p for p in problems if p]
+
+
+def apply_changes(setup: SimSetup, old: Dict[str, str], new: Dict[str, str]) -> List[str]:
+    """Apply to ``setup`` only the settings that differ between two versions of the header, so
+    that editing one ``@sim`` value does not undo others changed in the UI since. A value that
+    cannot be parsed (say, half typed) leaves its setting alone. Returns problems in ``new``."""
+    for key in old:
+        if key not in new:
+            _clear_key(setup, key)
+    for key, val in new.items():
+        if old.get(key) != val:
+            _set_key(setup, key, val)
+    return parse(new)[1]
 
 
 def format_header(setup: SimSetup) -> str:
@@ -107,12 +161,11 @@ def format_header(setup: SimSetup) -> str:
     return "\n".join(lines)
 
 
-_SIM_LINE = re.compile(r"^\s*(?:;|//)\s*@sim\b.*$", re.M)
+_SIM_LINE = re.compile(r"^[ \t]*(?:;|//)[ \t]*@sim\b.*(?:\n|\Z)", re.M)
 
 
 def replace_header(source: str, header: str) -> str:
-    """Remove existing ``@sim`` lines from ``source`` and put ``header`` at the top."""
+    """Remove existing ``@sim`` lines from ``source`` and put ``header`` at the top, leaving
+    everything else exactly as it was."""
     body = _SIM_LINE.sub("", source)
-    body = re.sub(r"\A\n+", "", body)
-    body = re.sub(r"\n{3,}", "\n\n", body)
     return (header + "\n" + body) if header else body

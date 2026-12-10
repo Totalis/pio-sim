@@ -218,3 +218,57 @@ def test_expression_evaluator():
     assert evaluate("0x10 + 0b11") == 19
     assert evaluate("A * 2", {"A": 21}) == 42
     assert evaluate("::1") == 0x80000000
+
+
+# -- input that used to raise instead of being reported ---------------------------------- #
+
+
+@pytest.mark.parametrize("src", [".", ".1", "nop\n. foo", "set x, 1 << -1", "set x, 1 << 999999999", "set x, " + "(" * 5000])
+def test_malformed_source_is_reported_not_raised(src):
+    r = assemble(src)
+    assert not r.ok and r.errors
+
+
+def test_leading_zeros_are_decimal():
+    o, _ = ops("set x, 08\nset x, 010")
+    assert o == [0xE028, 0xE02A]
+
+
+def test_source_with_only_ignored_directives_is_an_error():
+    assert not assemble(".fifo tx\n").ok
+
+
+# -- pico-sdk files ----------------------------------------------------------------------- #
+
+SDK_FILE = """.pio_version 0
+.program demo
+.side_set 1
+.lang_opt python sideset_init = pico.PIO.OUT_HIGH
+.wrap_target
+    out x, 1       side 0 [2]
+    nop            side 1
+.wrap
+
+% c-sdk {
+#include "hardware/clocks.h"
+/* a C comment that never closes on this line
+static inline void demo_init(PIO pio, uint sm) {
+    pio_gpio_init(pio, 0); // { braces } and ; semicolons
+}
+%}
+"""
+
+
+def test_sdk_code_block_is_skipped():
+    o, p = ops(SDK_FILE)
+    assert o == [0x6221, 0xB042] and p.name == "demo"
+
+
+def test_code_after_a_code_block_keeps_its_line_number():
+    r = assemble("nop\n% c-sdk {\nint x;\n%}\nbogus\n")
+    assert [d.line for d in r.errors] == [5]
+
+
+def test_unclosed_code_block_is_reported_where_it_starts():
+    r = assemble("nop\n% c-sdk {\nint x;\n")
+    assert [d.line for d in r.errors] == [2] and "not closed" in r.errors[0].message

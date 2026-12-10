@@ -6,7 +6,7 @@ text into opcodes plus the program-level settings that live in the source
 
 Supported: labels, ``.program``, ``.define [public]``, ``.origin``, ``.side_set N
 [opt] [pindirs]``, ``.wrap_target``, ``.wrap``, ``.word``, ``.lang_opt`` (ignored),
-integer expressions, ``[delay]`` and ``side`` clauses and every RP2040
+``% c-sdk { ... %}`` code blocks (skipped), integer expressions, ``[delay]`` and ``side`` clauses and every RP2040
 instruction (JMP, WAIT, IN, OUT, PUSH, PULL, MOV, IRQ, SET, NOP).
 """
 
@@ -168,6 +168,8 @@ class _Expr:
         while self.peek() in ("<<", ">>"):
             op = self.take()
             r = self._sum()
+            if not 0 <= r <= 63:
+                raise AsmError(f"Shift count {r} out of range (0..63)")
             v = (v << r) if op == "<<" else (v >> r)
         return v
 
@@ -220,7 +222,8 @@ class _Expr:
             self.take()
             return v
         if t[0].isdigit():
-            return int(t, 0)
+            # Plain digits are decimal even with leading zeros, which int(t, 0) rejects.
+            return int(t, 10) if t.isdigit() else int(t, 0)
         if t in self.symbols:
             return self.symbols[t]
         raise AsmError(f"Unknown symbol '{t}'")
@@ -256,6 +259,10 @@ _OUT_DESTS = {"pins": 0, "x": 1, "y": 2, "null": 3, "pindirs": 4, "pc": 5, "isr"
 _MOV_DESTS = {"pins": 0, "x": 1, "y": 2, "pindirs": 3, "exec": 4, "pc": 5, "isr": 6, "osr": 7}
 _MOV_SRCS = {"pins": 0, "x": 1, "y": 2, "null": 3, "status": 5, "isr": 6, "osr": 7}
 _SET_DESTS = {"pins": 0, "x": 1, "y": 2, "pindirs": 4}
+
+# ``% c-sdk {`` ... ``%}``: host code that pioasm copies into its output. Not PIO assembly.
+CODE_BLOCK_START = re.compile(r"^\s*%\s*[^\s%{]*\s*\{")
+CODE_BLOCK_END = re.compile(r"^\s*%\}")
 
 _IGNORED_DIRECTIVES = {".lang_opt", ".pio_version", ".clock_div"}
 
@@ -297,7 +304,15 @@ class _Assembler:
     # -- pass 1: split into statements, directives and labels -------------- #
     def strip_comments(self):
         in_block = False
+        code_block_line = 0  # line of the "% xxx {" we are inside (0 = not in a code block)
         for lineno, raw in enumerate(self.source.splitlines(), 1):
+            if code_block_line:
+                if CODE_BLOCK_END.match(raw):
+                    code_block_line = 0
+                continue
+            if not in_block and CODE_BLOCK_START.match(raw):
+                code_block_line = lineno
+                continue
             out = []
             i = 0
             while i < len(raw):
@@ -320,6 +335,8 @@ class _Assembler:
                 out.append(raw[i])
                 i += 1
             yield lineno, "".join(out).strip()
+        if code_block_line:
+            self.err(code_block_line, "Code block is not closed with '%}'")
 
     def collect_sim(self, comment: str):
         m = re.match(r"\s*@sim\b(.*)$", comment)
@@ -361,6 +378,8 @@ class _Assembler:
 
     def directive(self, lineno: int, text: str, sideset_locked: bool) -> bool:
         m = re.match(r"(\.[A-Za-z_]+)\s*(.*)$", text)
+        if not m:
+            raise AsmError(f"Cannot parse directive '{text}'")
         name, arg = m.group(1).lower(), m.group(2).strip()
         p = self.program
         if name == ".program":
@@ -421,7 +440,7 @@ class _Assembler:
         n = len(self.stmts)
         if n > 32:
             self.err(self.stmts[32].line, f"Program has {n} instructions; PIO memory holds 32")
-        if n == 0 and not self.diags:
+        if n == 0 and not any(d.severity == "error" for d in self.diags):
             self.err(0, "No instructions")
         for st in self.stmts[:32]:
             try:
@@ -599,4 +618,9 @@ class _Assembler:
 
 def assemble(source: str) -> AsmResult:
     """Assemble PIO source text. Never raises; inspect ``result.errors``."""
-    return _Assembler(source).run()
+    asm = _Assembler(source)
+    try:
+        return asm.run()
+    except Exception as e:  # a bug here must show up as an error, not leave stale code runnable
+        diag = Diagnostic(0, f"Internal assembler error: {type(e).__name__}: {e}")
+        return AsmResult(None, [*asm.diags, diag], asm.sim)

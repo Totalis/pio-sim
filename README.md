@@ -9,7 +9,7 @@ FIFOs, GPIO pins and a logic-analyser style waveform.
 
 ## What you get
 - **Editor** with syntax colouring, error markers, breakpoints (click the gutter / F9) and a live execution marker. The gutter shows source line numbers and, in teal, each instruction's address (the PC value).
-- **Assembler** for pioasm syntax: labels, `.define`, `.side_set N [opt] [pindirs]`, `.wrap_target/.wrap`, expressions, `[delay]`, `side`.
+- **Assembler** for pioasm syntax: labels, `.define`, `.side_set N [opt] [pindirs]`, `.wrap_target/.wrap`, expressions, `[delay]`, `side`. `% c-sdk { ... %}` blocks are skipped, so Pico SDK `.pio` files open as they are.
   Verified against the Pico SDK's generated opcodes for blink, ws2812 and uart_tx.
 - **Run / Pause (F5), Step cycle (F10), Step instruction (F11), Step back (Shift+F10), Reset (Ctrl+R)**, speed from 1 cycle/s to max, "Run for N cycles".
 - **Registers** X, Y, ISR, OSR as bit strips (click a bit to flip it while paused), shift counters, changed values highlighted.
@@ -20,14 +20,16 @@ FIFOs, GPIO pins and a logic-analyser style waveform.
 
 ## Simulator setup lives in the file
 Pin mapping, shift/autopush options, TX words and input drivers are stored in `; @sim` comment lines at the top of a `.pio`
-file (saved automatically by *Save*), e.g. `; @sim out_count=1 autopull=true pull_threshold=8 tx=[0x55] drive0=clock:16`.
+file, e.g. `; @sim out_count=1 autopull=true pull_threshold=8 tx=[0x55] drive0=clock:16`. Edit those lines and the simulator picks
+them up; change the setup in the window and *Save* writes it back to them.
 
 ## Conventions and limits
 - Every clock cycle is its own step: an instruction takes one cycle and each `[delay]` cycle after it is shown separately (status chip `DELAY k/n`, dashed `delay [n]` box in the PC row). An instruction samples the pins as they are during its own cycle.
 - A pin written by an instruction changes at the start of that instruction's cycle and holds through its delay.
 - One state machine is simulated. Unsupported by `pioemu` (the sim halts with a message): IRQ, WAIT IRQ, MOV `::`, MOV to PINDIRS/EXEC, MOV STATUS, OUT EXEC.
-- IN/WAIT/JMP PIN/MOV PINS use absolute GPIO numbers. Inputs are sampled once per instruction.
-- Side-set (incl. `opt`, `pindirs`) is applied by this front end; everything else is executed by `pioemu`.
+- IN, WAIT, JMP PIN and MOV from PINS use absolute GPIO numbers. Inputs are sampled once per instruction.
+- A value written to a pin while it is an input is kept, and drives the pin once it becomes an output (open-drain buses rely on this).
+- Side-set (incl. `opt`, `pindirs`) and pin outputs are applied by this front end; everything else is executed by `pioemu`.
 
 ## Layout
 `pioasm.py` assembler · `engine.py` session over `pioemu.emulate` (history, side-set, inputs) · `simfile.py` `@sim` headers ·

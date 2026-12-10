@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
-from typing import Dict, Iterable, Set
+from collections.abc import MutableSet
+from typing import Dict, Iterable, List, Set
 
 from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import (
@@ -18,6 +20,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QPlainTextEdit, QTextEdit, QWidget
 
 from . import theme as T
+from .pioasm import CODE_BLOCK_END, CODE_BLOCK_START
 
 
 def _fmt(color: str, bold=False, italic=False) -> QTextCharFormat:
@@ -53,8 +56,13 @@ class PioHighlighter(QSyntaxHighlighter):
         self._line_comment = re.compile(r"(;|//).*$")
 
     def highlightBlock(self, text: str):
-        # block comments (state 1 = inside /* ... */)
-        in_block = self.previousBlockState() == 1
+        # states: 1 = inside /* ... */, 2 = inside a "% c-sdk { ... %}" code block
+        prev = self.previousBlockState()
+        if prev == 2 or (prev != 1 and CODE_BLOCK_START.match(text)):
+            self.setFormat(0, len(text), self.comment)
+            self.setCurrentBlockState(0 if prev == 2 and CODE_BLOCK_END.match(text) else 2)
+            return
+        in_block = prev == 1
         start = 0
         spans = []
         i = 0
@@ -97,6 +105,52 @@ class PioHighlighter(QSyntaxHighlighter):
             self.setFormat(cpos, len(text) - cpos, self.sim if is_sim else self.comment)
 
 
+class BreakpointSet(MutableSet):
+    """The line numbers (1-based) that carry a breakpoint.
+
+    Each breakpoint is held as a text cursor over its line's text, which Qt keeps up to date as
+    the document changes: it follows its line when lines are added or removed above, and goes
+    away when its text is deleted."""
+
+    def __init__(self, document):
+        self._doc = document
+        self._marks: List[QTextCursor] = []
+
+    @classmethod
+    def _from_iterable(cls, it):
+        return set(it)  # results of &, |, - are plain sets
+
+    def _line_of(self, mark: QTextCursor) -> int:
+        return self._doc.findBlock(mark.selectionStart()).blockNumber() + 1
+
+    def _lines(self) -> Set[int]:
+        self._marks = [m for m in self._marks if m.hasSelection()]
+        return {self._line_of(m) for m in self._marks}
+
+    def __contains__(self, line):
+        return line in self._lines()
+
+    def __iter__(self):
+        return iter(sorted(self._lines()))
+
+    def __len__(self):
+        return len(self._lines())
+
+    def add(self, line: int):
+        if line in self:
+            return
+        block = self._doc.findBlockByNumber(line - 1)
+        text = block.text()
+        mark = QTextCursor(block)
+        mark.setPosition(block.position() + len(text) - len(text.lstrip()))
+        mark.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+        if mark.hasSelection():
+            self._marks.append(mark)
+
+    def discard(self, line: int):
+        self._marks = [m for m in self._marks if self._line_of(m) != line]
+
+
 class _Gutter(QWidget):
     def __init__(self, editor: "CodeEditor"):
         super().__init__(editor)
@@ -125,7 +179,7 @@ class CodeEditor(QPlainTextEdit):
         self.highlighter = PioHighlighter(self.document())
         self.gutter = _Gutter(self)
         self.gutter.setToolTip("Left: source line number.  Right (teal): instruction address = PC value.\nClick to toggle a breakpoint.")
-        self.breakpoint_lines: Set[int] = set()
+        self.breakpoint_lines = BreakpointSet(self.document())
         self.exec_line = 0
         self.exec_delay = False
         self.diag_lines: Dict[int, str] = {}  # line -> "error" | "warning"
@@ -278,6 +332,21 @@ class CodeEditor(QPlainTextEdit):
             self.insertPlainText("    ")
             return
         super().keyPressEvent(e)
+
+    def replace_text(self, new: str):
+        """Change the text to ``new`` by editing only the part that differs, which keeps undo,
+        the cursor and breakpoints intact (setPlainText would lose all three)."""
+        old = self.toPlainText()
+        start = len(os.path.commonprefix([old, new]))
+        room = min(len(old), len(new)) - start
+        tail = 0
+        while tail < room and old[-1 - tail] == new[-1 - tail]:
+            tail += 1
+        qlen = lambda s: len(s.encode("utf-16-le")) // 2  # Qt positions count UTF-16 units
+        edit = QTextCursor(self.document())
+        edit.setPosition(qlen(old[:start]))
+        edit.setPosition(qlen(old[: len(old) - tail]), QTextCursor.KeepAnchor)
+        edit.insertText(new[start : len(new) - tail])
 
     def goto_line(self, line: int):
         blk = self.document().findBlockByNumber(max(0, line - 1))
