@@ -504,18 +504,16 @@ class Session:
         latch = self._latch_after(top.latch, ins.opcode, before, after)
         after, latch = self._apply_side_set(after, latch, ins.opcode)
         inputs = self.effective_inputs(before.clock)
-        after = replace(after, pin_values=merge_pins(latch, after.pin_directions, inputs))
         # The library folds the delay into one step; split it back out so each delay cycle
         # is visible on its own: the instruction occupies one cycle, the delay follows.
         delay = max(0, after.clock - before.clock - 1)
-        after = replace(after, clock=before.clock + 1)
-
-        rx_len = len(self.rx_log)
+        clock = before.clock + 1
+        changes = {"clock": clock, "pin_values": merge_pins(latch, after.pin_directions, inputs)}
         if self.auto_drain and after.receive_fifo:
-            for v in after.receive_fifo:
-                self.rx_log.append((after.clock, v))
-            rx_len = len(self.rx_log)
-            after = replace(after, receive_fifo=deque())
+            self.rx_log.extend((clock, v) for v in after.receive_fifo)
+            changes["receive_fifo"] = deque()
+        rx_len = len(self.rx_log)
+        after = replace(after, **changes)
 
         self.trace.append(
             TraceEntry(

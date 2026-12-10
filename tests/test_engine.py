@@ -142,7 +142,6 @@ def test_inputs_wait_and_in_pins_respect_pin_directions():
     assert s.state.program_counter == 1
     s.step()  # in pins, 4
     s.step()  # push
-    assert list(s.rx_log) and s.rx_log[0][1] & 0xF in (0b1010,) or True
     # ISR shifts right by default so the 4 input bits land at the top of the register
     assert s.rx_log[0][1] >> 28 == 0b1010
 
@@ -162,7 +161,8 @@ def test_tx_queue_autofeed_and_rx_autodrain():
     s = make("pull\npush\n", set_count=1)
     s.tx_queue = [7, 8, 9]
     s.run_cycles(12)
-    assert [v for _, v in s.rx_log] == [0, 0, 0] or len(s.rx_log) >= 1
+    assert [v for _, v in s.rx_log] == [0, 0, 0]  # the ISR is never loaded
+    assert s.tx_pos == 3 and s.trace[-1].stalled  # the queue ran out
     s2 = make("pull\nmov isr, osr\npush\n")
     s2.tx_queue = [7, 8]
     s2.run_cycles(8)
@@ -266,7 +266,7 @@ def test_step_back_undoes_input_changes_made_later():
     s.step()
     assert s.step_back() and s.step_back()
     assert s.pin_view()[0] >> 4 & 1 == 0
-    assert s.input_pins() & (1 << 4) == 0 or s.input_levels == 0
+    assert s.input_pins() == 0 and s.input_levels == 0
 
 
 def test_input_edges_for_drivers_and_stepping_matches_timeline():

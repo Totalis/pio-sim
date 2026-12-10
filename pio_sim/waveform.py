@@ -5,8 +5,8 @@ from __future__ import annotations
 from bisect import bisect_right
 from typing import Callable, List, Optional, Set, Tuple
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QPainter, QPainterPath, QPen
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
@@ -45,6 +45,7 @@ class WaveCanvas(QWidget):
         super().__init__(parent)
         self.get_session = get_session
         self.t0 = 0.0
+        self.y0 = 0.0  # pixels the rows are scrolled up by, when they do not all fit
         self.ppc = 6.0  # pixels per cycle
         self.follow = True
         self.show_pc = True
@@ -56,6 +57,8 @@ class WaveCanvas(QWidget):
         self.row_h = ROW_H
         self._drag_x: Optional[float] = None
         self._drag_t0 = 0.0
+        self._drag_y = 0.0
+        self._drag_y0 = 0.0
         self.setMouseTracking(True)
         self.setMinimumHeight(150)
         self.setCursor(Qt.CrossCursor)
@@ -85,7 +88,22 @@ class WaveCanvas(QWidget):
         mask = self.auto_mask | self.get_session().input_pins()
         return [p for p in range(32) if (mask >> p) & 1]
 
+    def rows(self) -> List[str]:
+        return (["PC"] if self.show_pc else []) + [f"GPIO{n}" for n in self.pins()]
+
     # -- geometry ------------------------------------------------------------------
+    def rows_view_h(self) -> int:
+        """Height available for rows, below the ruler."""
+        return max(0, self.height() - RULER_H)
+
+    def max_y0(self) -> float:
+        """How far the rows can scroll: 0 when they all fit."""
+        return max(0.0, len(self.rows()) * ROW_H - self.rows_view_h())
+
+    def scroll_rows(self, y0: float):
+        self.y0 = min(max(0.0, y0), self.max_y0())
+        self.update()
+
     def span(self) -> float:
         return max(1.0, (self.width() - LABEL_W - 8) / self.ppc)
 
@@ -136,9 +154,10 @@ class WaveCanvas(QWidget):
         p.fillRect(self.rect(), T.qc(T.BG))
         s = self.get_session()
         tr = s.trace
-        rows = (["PC"] if self.show_pc else []) + [f"GPIO{n}" for n in self.pins()]
+        rows = self.rows()
         w, h = self.width(), self.height()
         self.row_h = min(MAX_ROW_H, max(ROW_H, (h - RULER_H - 4) / max(1, len(rows))))
+        self.y0 = min(self.y0, self.max_y0())
         t1 = self.t0 + self.span()
         plot_l = LABEL_W
 
@@ -185,7 +204,7 @@ class WaveCanvas(QWidget):
 
         p.save()
         p.setClipRect(QRectF(plot_l, RULER_H, w - plot_l, h - RULER_H))
-        y = RULER_H
+        y = RULER_H - self.y0
         for row, name in enumerate(rows):
             top = y + row * self.row_h
             if row % 2:
@@ -196,7 +215,8 @@ class WaveCanvas(QWidget):
                 self._draw_pin(p, s, int(name[4:]), i0, i1, stride, top)
         p.restore()
 
-        # row labels (outside the clip)
+        # row labels
+        p.setClipRect(QRectF(0, RULER_H, w, h - RULER_H))
         p.setFont(T.mono(9.5))
         for row, name in enumerate(rows):
             top = y + row * self.row_h
@@ -273,28 +293,29 @@ class WaveCanvas(QWidget):
         y_of = lambda level: hi_y if level else lo_y
         y_prev = None  # where the previous run left off
         for is_out, end, edges in self.pin_runs(s, pin, i0, i1, stride):
+            # Plain lines, at most one edge per pixel: outlining thousands of edges as a single
+            # path takes Qt over a second.
             x, yy = self.x_of(edges[0][0]), y_of(edges[0][1])
-            path, fill = QPainterPath(), QPainterPath()
-            path.moveTo(x, yy if y_prev is None else y_prev)
-            path.lineTo(x, yy)
-            fill.moveTo(x, lo_y)
-            fill.lineTo(x, yy)
-            for t, level in edges[1:]:
-                x, yn = self.x_of(t), y_of(level)
-                for sub in (path, fill):
-                    sub.lineTo(x, yy)
-                    sub.lineTo(x, yn)
+            lines, fills = [], []
+            if y_prev is not None and y_prev != yy:
+                lines.append(QLineF(x, y_prev, x, yy))
+            for t, level in edges[1:] + [(end, None)]:
+                xn, yn = self.x_of(t), yy if level is None else y_of(level)
+                if xn - x >= 1 or level is None:
+                    lines.append(QLineF(x, yy, xn, yy))
+                    if yy == hi_y:
+                        fills.append(QRectF(x, hi_y, xn - x, lo_y - hi_y))
+                    x = xn
+                if yn != yy and not (lines and lines[-1].x1() == lines[-1].x2() == x):
+                    lines.append(QLineF(x, yy, x, yn))
                 yy = yn
-            xe = self.x_of(end)
-            path.lineTo(xe, yy)
-            fill.lineTo(xe, yy)
-            fill.lineTo(xe, lo_y)
-            fill.closeSubpath()
             col = T.GREEN if is_out else T.BLUE
-            p.fillPath(fill, T.qc(col, 36))
-            p.setPen(QPen(T.qc(col), 1.7, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
+            p.setPen(Qt.NoPen)
+            p.setBrush(T.qc(col, 36))
+            p.drawRects(fills)
+            p.setPen(QPen(T.qc(col), 1.7, Qt.SolidLine, Qt.SquareCap))
             p.setBrush(Qt.NoBrush)
-            p.drawPath(path)
+            p.drawLines(lines)
             y_prev = yy
         now = s.clock
         if not (s.state.pin_directions >> pin) & 1 and now >= self.t0:
@@ -351,6 +372,7 @@ class WaveCanvas(QWidget):
             dx = e.position().x() - self._drag_x
             self.t0 = self._drag_t0 - dx / self.ppc
             self.clamp()
+            self.scroll_rows(self._drag_y0 - (e.position().y() - self._drag_y))
             self.follow = False
             self.changed.emit()
         self.update()
@@ -363,6 +385,7 @@ class WaveCanvas(QWidget):
         if e.button() == Qt.LeftButton:
             self._drag_x = e.position().x()
             self._drag_t0 = self.t0
+            self._drag_y, self._drag_y0 = e.position().y(), self.y0
             self.setCursor(Qt.ClosedHandCursor)
 
     def mouseReleaseEvent(self, e):
@@ -376,6 +399,9 @@ class WaveCanvas(QWidget):
         dy = e.angleDelta().y() or e.angleDelta().x()
         if e.modifiers() & Qt.ControlModifier:
             self.zoom(1.25 if dy > 0 else 0.8, e.position().x())
+        elif e.modifiers() & Qt.ShiftModifier or e.position().x() < LABEL_W:
+            self.scroll_rows(self.y0 - (dy / 120) * ROW_H)
+            self.changed.emit()
         else:
             self.t0 -= (dy / 120) * self.span() * 0.15
             self.clamp()
@@ -387,6 +413,7 @@ class WaveCanvas(QWidget):
     def resizeEvent(self, e):
         self.apply_follow()
         super().resizeEvent(e)
+        self.changed.emit()  # the scroll bars' ranges depend on the size
 
 
 class WaveformView(QWidget):
@@ -427,11 +454,18 @@ class WaveformView(QWidget):
         for b in (self.btn_follow, self.btn_fit, self.btn_in, self.btn_out, self.btn_pc, self.btn_pins):
             bar.addWidget(b)
         bar.addStretch(1)
-        hint = QLabel("drag: pan  ·  wheel: scroll  ·  Ctrl+wheel: zoom")
+        hint = QLabel("drag: pan  ·  wheel: scroll  ·  Shift+wheel: scroll pins  ·  Ctrl+wheel: zoom")
         hint.setStyleSheet(f"color: {T.FAINT};")
         bar.addWidget(hint)
         lay.addLayout(bar)
-        lay.addWidget(self.canvas, 1)
+        plot = QHBoxLayout()
+        plot.setSpacing(0)
+        plot.addWidget(self.canvas, 1)
+        self.vscroll = QScrollBar(Qt.Vertical)
+        self.vscroll.setSingleStep(ROW_H)
+        self.vscroll.hide()
+        plot.addWidget(self.vscroll)
+        lay.addLayout(plot, 1)
         self.scroll = QScrollBar(Qt.Horizontal)
         lay.addWidget(self.scroll)
 
@@ -442,6 +476,7 @@ class WaveformView(QWidget):
         self.btn_pc.toggled.connect(self._pc_toggled)
         self.canvas.changed.connect(self._canvas_changed)
         self.scroll.valueChanged.connect(self._scrolled)
+        self.vscroll.valueChanged.connect(self._vscrolled)
         self._syncing = False
 
     # pin menu ---------------------------------------------------------------------
@@ -485,6 +520,7 @@ class WaveformView(QWidget):
     def _auto_toggled(self, on: bool):
         self.canvas.manual = None if on else set(self.canvas.pins())
         self._sync_pin_buttons()
+        self._sync_scroll()
         self.canvas.update()
         self.pinsChanged.emit()
 
@@ -495,6 +531,7 @@ class WaveformView(QWidget):
         self.auto_btn.blockSignals(True)
         self.auto_btn.setChecked(False)
         self.auto_btn.blockSignals(False)
+        self._sync_scroll()
         self.canvas.update()
         self.pinsChanged.emit()
 
@@ -511,6 +548,7 @@ class WaveformView(QWidget):
 
     def _pc_toggled(self, on: bool):
         self.canvas.show_pc = on
+        self._sync_scroll()
         self.canvas.update()
 
     def _canvas_changed(self):
@@ -529,6 +567,10 @@ class WaveformView(QWidget):
         self.btn_follow.blockSignals(False)
         self.canvas.update()
 
+    def _vscrolled(self, v: int):
+        if not self._syncing:
+            self.canvas.scroll_rows(v)
+
     def _sync_scroll(self):
         self._syncing = True
         clock = self.get_session().clock
@@ -536,6 +578,12 @@ class WaveformView(QWidget):
         self.scroll.setRange(0, mx)
         self.scroll.setPageStep(int(self.canvas.span()))
         self.scroll.setValue(int(min(self.canvas.t0, mx)))
+        self.canvas._scan_new()
+        my = int(self.canvas.max_y0())
+        self.vscroll.setRange(0, my)
+        self.vscroll.setPageStep(max(1, self.canvas.rows_view_h()))
+        self.vscroll.setValue(int(min(self.canvas.y0, my)))
+        self.vscroll.setVisible(my > 0)
         self._syncing = False
 
     # API ---------------------------------------------------------------------------

@@ -274,3 +274,24 @@ def test_code_after_a_code_block_keeps_its_line_number():
 def test_unclosed_code_block_is_reported_where_it_starts():
     r = assemble("nop\n% c-sdk {\nint x;\n")
     assert [d.line for d in r.errors] == [2] and "not closed" in r.errors[0].message
+
+
+@pytest.mark.parametrize("src", ["set x1", "out x8", "in x8", "mov xy", "mov x"])
+def test_operands_must_be_separated(src):
+    assert not assemble(src).ok
+
+
+@pytest.mark.parametrize(
+    "src,opcode",
+    [("set x 1", 0xE021), ("set x,1", 0xE021), ("out x,8", 0x6028), ("mov x ~y", 0xA02A), ("mov x,!y", 0xA02A)],
+)
+def test_operand_separators_that_are_allowed(src, opcode):
+    assert ops(src)[0] == [opcode]
+
+
+@pytest.mark.parametrize(
+    "src,opcode",
+    [("wait pin 0", 0x20A0), ("wait gpio 3", 0x2083), ("wait irq 1 rel", 0x20D1), ("wait 0 pin 2", 0x2022)],
+)
+def test_wait_polarity_defaults_to_one(src, opcode):
+    assert ops(src)[0] == [opcode]

@@ -542,10 +542,10 @@ class _Assembler:
                 raise AsmError(f"Jump target {addr} is beyond the end of the program", line)
             return 0, (cond << 5) | addr
         if mnem == "wait":
-            m = re.match(r"^(.+?)\s+(gpio|pin|irq)\b\s*,?\s*(.+?)(?:\s+(rel))?$", rest, re.I)
+            m = re.match(r"^(?:(.+?)\s+)?(gpio|pin|irq)\b\s*,?\s*(.+?)(?:\s+(rel))?$", rest, re.I)
             if not m:
-                raise AsmError("Usage: wait <0|1> gpio|pin|irq <index> [rel]", line)
-            pol = self.ev(m.group(1), line, lo=0, hi=1, what="polarity")
+                raise AsmError("Usage: wait [0|1] gpio|pin|irq <index> [rel]", line)
+            pol = self.ev(m.group(1), line, lo=0, hi=1, what="polarity") if m.group(1) else 1
             src = {"gpio": 0, "pin": 1, "irq": 2}[m.group(2).lower()]
             idx = self.ev(m.group(3), line, lo=0, hi=31 if src < 2 else 7, what="index")
             if m.group(4):
@@ -554,7 +554,7 @@ class _Assembler:
                 idx |= 0x10
             return 1, (pol << 7) | (src << 5) | idx
         if mnem in ("in", "out"):
-            m = re.match(r"^(\w+)\s*,?\s*(.+)$", rest)
+            m = re.match(r"^(\w+)\b\s*,?\s*(.+)$", rest)
             if not m:
                 raise AsmError(f"Usage: {mnem} <target>, <bit count>", line)
             table = _IN_SOURCES if mnem == "in" else _OUT_DESTS
@@ -579,7 +579,7 @@ class _Assembler:
                     raise AsmError(f"Unexpected '{w}' after {mnem}", line)
             return 4, ((1 if mnem == "pull" else 0) << 7) | (flag << 6) | (block << 5)
         if mnem == "mov":
-            m = re.match(r"^(\w+)\s*,?\s*(.+)$", rest)
+            m = re.match(r"^(\w+)\b\s*,?\s*(.+)$", rest)
             if not m:
                 raise AsmError("Usage: mov <dest>, [!|~|::]<source>", line)
             dkey = m.group(1).lower()
@@ -605,7 +605,7 @@ class _Assembler:
             wt = 1 if mode == "wait" else 0
             return 6, (clr << 6) | (wt << 5) | idx
         if mnem == "set":
-            m = re.match(r"^(\w+)\s*,?\s*(.+)$", rest)
+            m = re.match(r"^(\w+)\b\s*,?\s*(.+)$", rest)
             if not m:
                 raise AsmError("Usage: set <pins|x|y|pindirs>, <0..31>", line)
             key = m.group(1).lower()

@@ -15,7 +15,7 @@ FIFOs, GPIO pins and a logic-analyser style waveform.
 - **Registers** X, Y, ISR, OSR as bit strips (click a bit to flip it while paused), shift counters, changed values highlighted.
 - **FIFOs**: push TX words by hand or via an auto-fed queue; RX drains into a log.
 - **GPIO**: click an input pin to toggle it (takes effect from the current clock immediately: the grid, a dashed "pending" stub on the waveform, and a hint under the PC showing what the next `IN PINS` / `WAIT` / `JMP PIN` will see; stepping back undoes it); right-click to drive it with a clock or a bit pattern (e.g. a UART frame).
-- **Waveform** (pan/zoom/follow, PC row showing stalls), **execution trace**, **assembled listing**; export **VCD** (GTKWave/PulseView) and CSV.
+- **Waveform** (pan/zoom/follow, Shift+wheel to scroll the pins, PC row showing stalls), **execution trace**, **assembled listing**; export **VCD** (GTKWave/PulseView) and CSV.
 - **Examples**: blink, side-set square wave, WS2812, UART TX/RX, SPI loopback, PWM.
 
 ## Simulator setup lives in the file

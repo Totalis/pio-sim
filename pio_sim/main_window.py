@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from dataclasses import replace
+from html import escape
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import QElapsedTimer, QSize, Qt, QTimer
@@ -56,6 +57,8 @@ SPEEDS = [
     ("Max", 0),
 ]
 DEFAULT_SPEED_INDEX = 4
+TICK_SECONDS = 0.040  # longest the simulator runs before the window is redrawn
+RX_LOG_ROWS = 500  # the log list shows this many of the newest words
 
 ABOUT = """<h3>PIO Simulator</h3>
 <p>A front end for the <a href="https://pypi.org/project/rp2040-pio-emulator/">rp2040-pio-emulator</a>
@@ -86,10 +89,12 @@ class Chip(QLabel):
         c = self.COLORS[kind]
         q = T.qc(c)
         self.setText(text)
-        self.setStyleSheet(
+        style = (
             f"color: {c}; background: rgba({q.red()},{q.green()},{q.blue()},0.13); border: 1px solid {c};"
             "border-radius: 9px; padding: 1px 10px; font-weight: 600; font-size: 11px;"
         )
+        if style != self.styleSheet():
+            self.setStyleSheet(style)
 
 
 class MainWindow(QMainWindow):
@@ -181,6 +186,7 @@ class MainWindow(QMainWindow):
         self.hint_lbl.hide()
         self.machine.body.addWidget(self.hint_lbl)
         self.halt_lbl = QLabel("")
+        self.halt_lbl.setTextFormat(Qt.PlainText)
         self.halt_lbl.setWordWrap(True)
         self.halt_lbl.setStyleSheet(f"color: {T.RED};")
         self.halt_lbl.hide()
@@ -244,6 +250,8 @@ class MainWindow(QMainWindow):
         r2.addWidget(b_rxclear)
         self.fifos.body.addLayout(r2)
         self.rx_list = QListWidget()
+        self.rx_list.setUniformItemSizes(True)
+        self.rx_list.setToolTip(f"The last {RX_LOG_ROWS} words received")
         self.rx_list.setFont(T.mono(9.5))
         self.rx_list.setFixedHeight(84)
         self.rx_list.setStyleSheet(f"background: {T.BG}; border: 1px solid {T.BORDER}; border-radius: 6px;")
@@ -313,6 +321,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(main_split)
 
         self.status_msg = QLabel("")
+        self.status_msg.setTextFormat(Qt.PlainText)
         self.statusBar().addWidget(self.status_msg, 1)
         self.pc_status = QLabel("")
         self.statusBar().addPermanentWidget(self.pc_status)
@@ -572,15 +581,15 @@ class MainWindow(QMainWindow):
         dt = self._elapsed.restart() / 1000.0
         cps = self.speed.currentData()
         reason = None
+        deadline = time.perf_counter() + TICK_SECONDS
         if cps == 0:
-            deadline = time.perf_counter() + 0.012
             while time.perf_counter() < deadline:
                 reason = self._advance_one()
                 if reason:
                     break
         else:
             self._budget = min(self._budget + cps * dt, max(cps * 0.25, 40))
-            while self._budget >= 1:
+            while self._budget >= 1 and time.perf_counter() < deadline:
                 c0 = s.clock
                 reason = self._advance_one()
                 self._budget -= s.clock - c0
@@ -950,9 +959,9 @@ class MainWindow(QMainWindow):
         act = s.active_instruction()
         if s.delay_left and act:
             done = s.delay_total - s.delay_left
-            nxt = (f"<b>{ins.text}</b>" if ins else "outside program")
+            nxt = (f"<b>{escape(ins.text)}</b>" if ins else "outside program")
             self.next_lbl.setText(
-                f"<span style='color:{T.DELAY}'>delaying after</span> <b>{act.text}</b> "
+                f"<span style='color:{T.DELAY}'>delaying after</span> <b>{escape(act.text)}</b> "
                 f"<span style='color:{T.DELAY}'>— delay cycle {done} of {s.delay_total}, "
                 f"{s.delay_left} left</span><br>"
                 f"<span style='color:{T.DIM}'>next: PC {st.program_counter} →</span> {nxt}"
@@ -960,7 +969,7 @@ class MainWindow(QMainWindow):
         elif ins:
             self.next_lbl.setText(
                 f"<span style='color:{T.DIM}'>PC {st.program_counter} →</span> "
-                f"<b>{ins.text}</b>  <span style='color:{T.FAINT}'>0x{ins.opcode:04X}</span>"
+                f"<b>{escape(ins.text)}</b>  <span style='color:{T.FAINT}'>0x{ins.opcode:04X}</span>"
             )
         else:
             self.next_lbl.setText(f"PC {st.program_counter} (outside program)")
@@ -980,8 +989,10 @@ class MainWindow(QMainWindow):
             if len(s.rx_log) < self._rx_shown:
                 self.rx_list.clear()
                 self._rx_shown = 0
-            for clk, v in s.rx_log[self._rx_shown:]:
-                self.rx_list.addItem(f"clk {clk:<8} 0x{v:08X}   {v}")
+            first = max(self._rx_shown, len(s.rx_log) - RX_LOG_ROWS)
+            self.rx_list.addItems([f"clk {clk:<8} 0x{v:08X}   {v}" for clk, v in s.rx_log[first:]])
+            for _ in range(self.rx_list.count() - RX_LOG_ROWS):
+                self.rx_list.takeItem(0)
             self._rx_shown = len(s.rx_log)
             self.rx_list.scrollToBottom()
 

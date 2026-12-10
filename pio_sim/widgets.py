@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QPainter, QPen
+from PySide6.QtGui import QPainter, QPen, QValidator
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -80,8 +81,10 @@ class BitStrip(QWidget):
         self.setToolTip("Click a bit to flip it (while paused)")
 
     def set_value(self, value: int, prev: Optional[int] = None, fill: int = -1):
-        self.value, self.prev, self.fill = value, value if prev is None else prev, fill
-        self.update()
+        new = (value, value if prev is None else prev, fill)
+        if new != (self.value, self.prev, self.fill):
+            self.value, self.prev, self.fill = new
+            self.update()
 
     def _geom(self):
         gap, group_gap = 1.5, 5.0
@@ -156,7 +159,9 @@ class RegisterRow(QWidget):
     def set_value(self, value: int, prev: int, counter: Optional[int] = None):
         changed = value != prev
         col = T.AMBER if changed else T.TEXT
-        self.hex.setStyleSheet(f"color: {col};")
+        style = f"color: {col};"
+        if style != self.hex.styleSheet():
+            self.hex.setStyleSheet(style)
         self.hex.setText(f"0x{value:08X}")
         self.dec.setText(str(value))
         if counter is not None:
@@ -203,8 +208,10 @@ class FifoView(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     def set_items(self, items):
-        self.items = list(items)
-        self.update()
+        items = list(items)
+        if items != self.items:
+            self.items = items
+            self.update()
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -349,6 +356,53 @@ class PinGrid(QWidget):
 # --------------------------------------------------------------------------- #
 
 
+def _leave_wheel_to_parent(self, e):
+    """Scrolling the panel must not change (and so reset the run) whatever is under the mouse."""
+    e.ignore()
+
+
+class ConfigSpin(QSpinBox):
+    wheelEvent = _leave_wheel_to_parent
+
+
+class ConfigCombo(QComboBox):
+    wheelEvent = _leave_wheel_to_parent
+
+
+class WordSpin(QDoubleSpinBox):
+    """A 32-bit unsigned value, typed in decimal or 0x hex. (QSpinBox stops at 2**31 - 1.)"""
+
+    wheelEvent = _leave_wheel_to_parent
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDecimals(0)
+        self.setRange(0, 0xFFFFFFFF)
+
+    @staticmethod
+    def _parse(text: str) -> int:
+        text = text.strip().lower()
+        return int(text, 16) if text.startswith("0x") else int(text)
+
+    def textFromValue(self, value):
+        return str(int(value))
+
+    def valueFromText(self, text):
+        try:
+            return float(self._parse(text))
+        except ValueError:
+            return self.value()
+
+    def validate(self, text, pos):
+        if text.strip().lower() in ("", "0x"):
+            return QValidator.Intermediate, text, pos
+        try:
+            ok = 0 <= self._parse(text) <= 0xFFFFFFFF
+        except ValueError:
+            ok = False
+        return (QValidator.Acceptable if ok else QValidator.Invalid), text, pos
+
+
 class ConfigPanel(QWidget):
     changed = Signal()
 
@@ -360,7 +414,7 @@ class ConfigPanel(QWidget):
         lay.setSpacing(10)
 
         def spin(lo, hi, tip=""):
-            s = QSpinBox()
+            s = ConfigSpin()
             s.setRange(lo, hi)
             s.setToolTip(tip)
             s.valueChanged.connect(self._emit)
@@ -397,7 +451,7 @@ class ConfigPanel(QWidget):
         lay.addWidget(pins)
 
         shift = Card("Shift registers")
-        self.isr_dir, self.osr_dir = QComboBox(), QComboBox()
+        self.isr_dir, self.osr_dir = ConfigCombo(), ConfigCombo()
         for c in (self.isr_dir, self.osr_dir):
             c.addItems(["Right (LSB first)", "Left (MSB first)"])
             c.currentIndexChanged.connect(self._emit)
@@ -423,10 +477,9 @@ class ConfigPanel(QWidget):
 
         init = Card("Start-up")
         self.start_pc = spin(0, 31)
-        self.init_x, self.init_y = QSpinBox(), QSpinBox()
-        self.init_isr = QSpinBox()
+        self.init_x, self.init_y, self.init_isr = WordSpin(), WordSpin(), WordSpin()
         for s in (self.init_x, self.init_y, self.init_isr):
-            s.setRange(0, 2**31 - 1)
+            s.setToolTip("Decimal or 0x hex")
             s.setFixedWidth(110)
             s.valueChanged.connect(self._emit)
         init.body.addLayout(row("Start PC", self.start_pc))
@@ -455,9 +508,9 @@ class ConfigPanel(QWidget):
         self.autopull.setChecked(c.autopull)
         self.pull_thr.setValue(c.pull_threshold)
         self.start_pc.setValue(c.start_pc)
-        self.init_x.setValue(min(c.init_x, 2**31 - 1))
-        self.init_y.setValue(min(c.init_y, 2**31 - 1))
-        self.init_isr.setValue(min(c.init_isr, 2**31 - 1))
+        self.init_x.setValue(c.init_x)
+        self.init_y.setValue(c.init_y)
+        self.init_isr.setValue(c.init_isr)
         self._lock = False
 
     def to_config(self, base: SMConfig) -> SMConfig:
@@ -471,5 +524,5 @@ class ConfigPanel(QWidget):
         c.autopush, c.push_threshold = self.autopush.isChecked(), self.push_thr.value()
         c.autopull, c.pull_threshold = self.autopull.isChecked(), self.pull_thr.value()
         c.start_pc = self.start_pc.value()
-        c.init_x, c.init_y, c.init_isr = self.init_x.value(), self.init_y.value(), self.init_isr.value()
+        c.init_x, c.init_y, c.init_isr = (int(s.value()) for s in (self.init_x, self.init_y, self.init_isr))
         return c

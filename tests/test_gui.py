@@ -4,8 +4,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import QCoreApplication
-from PySide6.QtGui import QTextCursor
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QTextCursor, QTextDocument, QWheelEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from pio_sim import theme as T
@@ -63,7 +64,7 @@ def test_run_pause_and_speed(win, app):
     spin_events(app, 250)
     win._toggle_run()
     assert not win._running and win.session.clock > 100
-    assert len(win.trace.model_._rows.__class__.__mro__) and win.trace.model_.rowCount() == len(win.session.trace)
+    assert win.trace.model_.rowCount() == len(win.session.trace)
 
 
 def test_breakpoint_stops_run_and_continue_passes_it(win, app):
@@ -471,3 +472,108 @@ def test_export_to_an_unwritable_path_warns(win, tmp_path, monkeypatch, warnings
     win._export_vcd()
     win._export_csv()
     assert warnings == ["Export failed"] * 2 and "Wrote" not in win.status_msg.text()
+
+
+# -- smaller things ------------------------------------------------------------------------- #
+
+
+def wheel(widget, dy, mods=Qt.NoModifier, x=None):
+    pos = QPointF(widget.rect().center())
+    if x is not None:
+        pos.setX(x)
+    ev = QWheelEvent(pos, QPointF(widget.mapToGlobal(pos)), QPoint(), QPoint(0, dy), Qt.NoButton, mods,
+                     Qt.NoScrollPhase, False)
+    QApplication.sendEvent(widget, ev)
+
+
+def test_wheel_over_a_config_field_does_not_change_it(win):
+    win._step_once()
+    for field in (win.config.out_base, win.config.init_x, win.config.isr_dir):
+        before = field.currentIndex() if field is win.config.isr_dir else field.value()
+        wheel(field, 120)
+        wheel(field, -120)
+        after = field.currentIndex() if field is win.config.isr_dir else field.value()
+        assert after == before
+    wheel(win.config.out_base, 120)
+    assert win.config.out_base.value() == 0 and win.session.clock == 1
+
+
+def test_initial_registers_keep_all_32_bits(win):
+    win._load_source("; @sim init_x=0xFFFFFFFF init_y=0x80000000 init_isr=0xDEADBEEF\nnop\n")
+    win.config.jmp_pin.setValue(3)
+    c = win.session.config
+    assert (c.init_x, c.init_y, c.init_isr) == (0xFFFFFFFF, 0x80000000, 0xDEADBEEF)
+    assert win.config.init_x.text() == "4294967295"
+
+
+def test_initial_registers_accept_hex_and_decimal(win):
+    field = win.config.init_x
+    for typed, value in [("0xDEADBEEF", 0xDEADBEEF), ("42", 42), ("0x1FFFFFFFF", 0x1FFFFFFF), ("4294967295", 0xFFFFFFFF)]:
+        field.selectAll()
+        QTest.keyClicks(field, typed)  # an overflowing digit is refused as it is typed
+        QTest.keyClick(field, Qt.Key_Return)
+        assert win.session.config.init_x == value, typed
+
+
+def test_instruction_text_containing_angle_brackets_is_shown_in_full(win):
+    win._load_source("set x, (1<<2) [3]\nnop\n")
+    shown = QTextDocument()
+    shown.setHtml(win.next_lbl.text())
+    assert "set x, (1<<2) [3]" in shown.toPlainText()
+    win._step_once()
+    shown.setHtml(win.next_lbl.text())
+    assert "set x, (1<<2) [3]" in shown.toPlainText()
+
+
+def test_rx_log_shows_only_the_newest_words(win):
+    from pio_sim.main_window import RX_LOG_ROWS
+    win._load_source("in x, 8\npush noblock\n")
+    win.session.run_cycles(2 * (RX_LOG_ROWS + 50))
+    win._refresh()
+    assert win.rx_list.count() == RX_LOG_ROWS and len(win.session.rx_log) == RX_LOG_ROWS + 50
+    assert win.rx_list.item(RX_LOG_ROWS - 1).text().startswith(f"clk {win.session.clock}")
+    win.session.run_cycles(20)
+    win._refresh()
+    assert win.rx_list.count() == RX_LOG_ROWS
+    for _ in range(4):
+        win._step_back()
+    assert win.rx_list.item(win.rx_list.count() - 1).text().startswith(f"clk {win.session.rx_log[-1][0]}")
+
+
+def test_waveform_scrolls_vertically_when_the_pins_do_not_fit(win, app):
+    win._load_source("; @sim out_count=16\nout pins, 16\n")
+    spin_events(app, 50)
+    canvas, bar = win.wave.canvas, win.wave.vscroll
+    assert len(canvas.rows()) == 17 and bar.isVisible() and bar.maximum() == int(canvas.max_y0()) > 0
+    bar.setValue(bar.maximum())
+    last_row_bottom = 26 + 17 * 34 - canvas.y0
+    assert last_row_bottom <= canvas.height()
+    canvas.grab()
+    assert canvas.y0 == bar.maximum()
+    wheel(canvas, 120, Qt.ShiftModifier)
+    assert canvas.y0 == bar.value() == bar.maximum() - 34
+    wheel(canvas, 120, x=10)  # over the pin names
+    assert canvas.y0 == bar.value() == bar.maximum() - 68
+    win._load_source("nop\n")
+    spin_events(app, 50)
+    assert not bar.isVisible() and canvas.max_y0() == 0
+    canvas.grab()
+    assert canvas.y0 == 0
+
+
+def test_zoomed_out_waveform_still_shows_every_pulse(win, app):
+    """Pulses narrower than a pixel share its column, but none disappears."""
+    win._load_source("; @sim set_count=1\nset pins, 1\nset pins, 0 [31]\nnop [31]\nnop [31]\nnop [2]\n")
+    win.session.run_cycles(100 * 10)
+    win._refresh()
+    canvas = win.wave.canvas
+    canvas.follow, canvas.t0, canvas.ppc = False, 0.0, 0.4
+    img = canvas.grab().toImage()
+    ratio = img.width() / canvas.width()
+    y = int((26 + canvas.row_h * 1.5) * ratio)  # halfway up the pin's row, where only edges are drawn
+    for pulse in range(10):
+        x = canvas.x_of(pulse * 100)
+        column = [img.pixelColor(int((x + d) * ratio), y) for d in (-1, 0, 1)]
+        assert any(c.green() > 100 and c.green() > c.red() + 40 for c in column), pulse
+    quiet = img.pixelColor(int(canvas.x_of(50) * ratio), y)
+    assert quiet.green() < 60
