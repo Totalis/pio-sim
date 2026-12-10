@@ -73,20 +73,25 @@ class SMConfig:
 class Wave:
     """A square-wave clock driven onto an input pin."""
 
-    period: int  # cycles; high for the second half (starts low)
+    period: int  # cycles; starts low, high for the second half (an odd period is low one cycle longer)
     phase: int = 0
 
+    def _split(self) -> Tuple[int, int]:
+        """(period, how many cycles of it are low)."""
+        period = max(2, self.period)
+        return period, period - period // 2
+
     def level(self, clock: int) -> int:
-        half = max(1, self.period // 2)
-        return ((clock + self.phase) // half) & 1
+        period, low = self._split()
+        return int((clock + self.phase) % period >= low)
 
     def edges(self, t0: int, t1: int) -> List[int]:
-        """Clocks in (t0, t1] at which the level can change."""
-        half = max(1, self.period // 2)
-        if (t1 - t0) // half > 20000:
+        """Clocks in (t0, t1] at which the level changes."""
+        period, low = self._split()
+        if (t1 - t0) // low > 20000:
             return []
-        first = t0 + half - ((t0 + self.phase) % half)
-        return list(range(first, t1 + 1, half))
+        start = t0 - (t0 + self.phase) % period  # start of the period containing t0
+        return [t for p in range(start, t1 + 1, period) for t in (p, p + low) if t0 < t <= t1]
 
 
 @dataclass
@@ -521,7 +526,7 @@ class Session:
                 dirs=after.pin_directions,
                 x=after.x_register,
                 y=after.y_register,
-                stalled=self._was_stalled(ins.opcode, before, after),
+                stalled=self._stalls(ins.opcode, before),
                 delay=0,
                 delay_total=delay,
             )
@@ -591,8 +596,8 @@ class Session:
         if major == 5:  # the library writes MOV PINS to GPIO0..31; hardware uses the OUT mapping
             return update_bits_32(latch, after.pin_values, c.out_base, c.out_count)
         if major == 3:
-            if c.autopull and before.output_shift_register.counter >= c.pull_threshold:
-                return latch  # stalled waiting for autopull: nothing was written
+            if self._stalls(opcode, before):
+                return latch  # nothing was written
             mask = pin_mask(c.out_base, c.out_count)
         else:
             mask = pin_mask(c.set_base, c.set_count)
@@ -613,19 +618,25 @@ class Session:
             return replace(state, pin_directions=update_bits_32(state.pin_directions, fld, base, ss.count)), latch
         return state, update_bits_32(latch, fld, base, ss.count)
 
-    def _was_stalled(self, opcode: int, before: pioemu.State, after: pioemu.State) -> bool:
-        major = (opcode >> 13) & 7
-        if major not in (1, 2, 3, 4):
-            return False
-        if major == 2 and not self.config.autopush:
-            return False
-        if major == 3 and not self.config.autopull:
-            return False
-        p = self.program
-        self_wrap = before.program_counter == p.wrap_top and p.wrap_target == before.program_counter
-        if self_wrap:
-            return False
-        return after.program_counter == before.program_counter
+    def _stalls(self, opcode: int, before: pioemu.State) -> bool:
+        """Does this instruction stall when run from ``before``? These are ``pioemu``'s own stall
+        conditions. An unchanged PC would not do as a test: an instruction that wraps or jumps
+        to itself leaves the PC alone when it completes, too."""
+        major, low, c = (opcode >> 13) & 7, opcode & 0xFF, self.config
+        isr, osr = before.input_shift_register, before.output_shift_register
+        rx_full = len(before.receive_fifo) >= FIFO_DEPTH
+        if major == 1:  # WAIT
+            return (before.pin_values >> (low & 0x1F)) & 1 != low >> 7
+        if major == 2:  # IN
+            return c.autopush and isr.counter >= c.push_threshold and rx_full
+        if major == 3:  # OUT
+            return c.autopull and osr.counter >= c.pull_threshold
+        if major == 4:
+            is_pull, conditional, block = low & 0x80, low & 0x40, low & 0x20
+            if not block or conditional and (osr if is_pull else isr).counter < 32:
+                return False
+            return not before.transmit_fifo if is_pull else rx_full
+        return False
 
     def step_back(self) -> bool:
         if len(self.history) <= 1:

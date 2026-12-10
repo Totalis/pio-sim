@@ -9,6 +9,7 @@ Example::
 
 from __future__ import annotations
 
+import codecs
 import re
 from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Tuple
@@ -22,6 +23,23 @@ class SimSetup:
     tx: List[int] = field(default_factory=list)
     drivers: Dict[int, object] = field(default_factory=dict)
     static_inputs: int = 0
+
+
+def read_source(path: str) -> Tuple[str, Optional[str]]:
+    """Read a source file whatever its encoding: UTF-8 or UTF-16, with or without a byte-order
+    mark, else Windows-1252. Returns (text, a note for the user if it was not UTF-8)."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    note = None
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        text, note = raw.decode("utf-16", errors="replace"), "UTF-16"
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text, note = raw.decode("cp1252", errors="replace"), "Windows-1252"
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text, f"Read as {note} text; saving will convert it to UTF-8" if note else None
 
 
 def _to_bool(v: str) -> bool:

@@ -164,9 +164,11 @@ def test_side_value_out_of_range():
     assert not r.ok
 
 
-def test_non_optional_sideset_defaults_to_zero_and_records_value():
-    _, p = ops(".side_set 2\nnop\nnop side 3")
-    assert [i.side for i in p.instructions] == [0, 3]
+def test_non_optional_sideset_is_required_on_every_instruction():
+    r = assemble(".side_set 2\nnop side 3\nnop\nnop side 0")
+    assert [d.line for d in r.errors] == [3] and "'side' is required" in r.errors[0].message
+    _, p = ops(".side_set 2\nnop side 0\nnop side 3\n.word 0xA042")  # .word has no side clause to give
+    assert [i.side for i in p.instructions] == [0, 3, None]
 
 
 def test_optional_sideset_none_when_omitted():

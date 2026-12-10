@@ -784,14 +784,17 @@ class MainWindow(QMainWindow):
             return
         path, _ = QFileDialog.getOpenFileName(self, "Open PIO program", "", "PIO programs (*.pio *.txt *.s);;All files (*)")
         if path:
-            try:
-                with open(path, encoding="utf-8") as f:
-                    text = f.read()
-            except OSError as e:
-                QMessageBox.warning(self, "Open failed", str(e))
-                return
-            self.path = path
-            self._load_source(text)
+            self.open_path(path)
+
+    def open_path(self, path: str):
+        try:
+            text, note = simfile.read_source(path)
+        except OSError as e:
+            QMessageBox.warning(self, "Open failed", str(e))
+            return
+        self.path = path
+        self._load_source(text)
+        self.status_msg.setText(note or "")
 
     def _current_setup(self) -> simfile.SimSetup:
         s = self.session
@@ -832,20 +835,28 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Export VCD", "pio.vcd", "Value change dump (*.vcd)")
         if path:
             pins = sorted(self.wave.shown_pins()) or list(range(32))
-            with open(path, "w") as f:
-                f.write(self.session.to_vcd(pins))
-            self.status_msg.setText(f"Wrote {path} (open with GTKWave or PulseView)")
+            if self._write_export(path, self.session.to_vcd(pins)):
+                self.status_msg.setText(f"Wrote {path} (open with GTKWave or PulseView)")
 
     def _export_csv(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export trace", "trace.csv", "CSV (*.csv)")
         if path:
             s = self.session
-            with open(path, "w") as f:
-                f.write("clock,cycles,pc,instruction,x,y,gpio,stalled\n")
-                for e in s.trace:
-                    text = s.program.instructions[e.pc].text.replace('"', "'") if e.pc < len(s.program) else ""
-                    f.write(f'{e.clock},{e.cycles},{e.pc},"{text}",{e.x},{e.y},0x{e.pins:08X},{int(e.stalled)}\n')
-            self.status_msg.setText(f"Wrote {path}")
+            lines = ["clock,cycles,pc,instruction,x,y,gpio,stalled\n"]
+            for e in s.trace:
+                text = s.program.instructions[e.pc].text.replace('"', "'") if e.pc < len(s.program) else ""
+                lines.append(f'{e.clock},{e.cycles},{e.pc},"{text}",{e.x},{e.y},0x{e.pins:08X},{int(e.stalled)}\n')
+            if self._write_export(path, "".join(lines)):
+                self.status_msg.setText(f"Wrote {path}")
+
+    def _write_export(self, path: str, text: str) -> bool:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError as e:  # e.g. the file is open in Excel
+            QMessageBox.warning(self, "Export failed", str(e))
+            return False
+        return True
 
     def _about(self):
         QMessageBox.about(self, "About PIO Simulator", ABOUT)
@@ -989,8 +1000,6 @@ def main(argv: Optional[List[str]] = None):
     T.apply_theme(app)
     w = MainWindow()
     w.show()
-    if len(argv) > 1 and os.path.exists(argv[1]):
-        w.path = argv[1]
-        with open(argv[1], encoding="utf-8") as f:
-            w._load_source(f.read())
+    if len(argv) > 1:
+        w.open_path(argv[1])
     sys.exit(app.exec())

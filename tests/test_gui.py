@@ -421,3 +421,53 @@ def test_waveform_shows_external_level_while_pin_is_an_input(win):
     # cycle 0 runs "set pindirs, 0", so the pin is an input reading the external 1 until cycle 4
     assert win.wave.canvas.pin_runs(s, 0, 0, 8) == [(0, 4, [(0, 1)]), (1, 8, [(4, 0)])]
     assert win.wave.canvas.pin_runs(s, 0, 0, 8, stride=2) == [(0, 4, [(0, 1)]), (1, 8, [(4, 0)])]
+
+
+def test_breakpoint_in_a_one_instruction_program_stops_once_per_stall(win, app):
+    win._load_source("pull block\n")
+    set_bp(win, 1)
+    win.speed.setCurrentIndex(win.speed.count() - 1)
+    win._toggle_run(); spin_events(app, 100)
+    assert win._running and win.session.clock > 5  # waiting out the stall
+    win.session.push_tx(1); spin_events(app, 100)
+    assert not win._running and not win.session.trace[-1].stalled  # wrapped round to it again
+    assert "STALLED" not in win.status_chip.text()
+
+
+# -- files -------------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def warnings(monkeypatch):
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: shown.append(title))
+    return shown
+
+
+@pytest.mark.parametrize(
+    "encoding,note",
+    [("utf-8", ""), ("utf-8-sig", ""), ("cp1252", "Windows-1252"), ("utf-16", "UTF-16")],
+)
+def test_files_open_whatever_their_encoding(win, tmp_path, warnings, encoding, note):
+    path = tmp_path / "f.pio"
+    path.write_bytes(".program a\r\n; 5 \u00b5s pulse\r\nnop\r\n".encode(encoding))
+    win.open_path(str(path))
+    assert win.editor.toPlainText() == ".program a\n; 5 \u00b5s pulse\nnop\n"
+    assert win._last_res.ok and not warnings and not win._is_modified()
+    assert note in win.status_msg.text() and bool(note) == bool(win.status_msg.text())
+    win.config.out_base.setValue(3)
+    win._save()
+    assert path.read_text(encoding="utf-8") == "; @sim out_base=3\n.program a\n; 5 \u00b5s pulse\nnop\n"
+
+
+def test_opening_a_missing_file_warns_and_keeps_the_current_one(win, tmp_path, warnings):
+    before = win.editor.toPlainText()
+    win.open_path(str(tmp_path / "nope.pio"))
+    assert warnings == ["Open failed"] and win.editor.toPlainText() == before and win.path is None
+
+
+def test_export_to_an_unwritable_path_warns(win, tmp_path, monkeypatch, warnings):
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(tmp_path / "no" / "x"), ""))
+    win._export_vcd()
+    win._export_csv()
+    assert warnings == ["Export failed"] * 2 and "Wrote" not in win.status_msg.text()

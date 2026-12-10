@@ -32,7 +32,7 @@ class ClockDialog(QDialog):
         form.addRow("Period", self.period)
         form.addRow("Phase offset", self.phase)
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("Square wave, 50% duty, starting low."))
+        lay.addWidget(QLabel("Square wave, starting low. 50% duty; an odd period is low one cycle longer."))
         lay.addLayout(form)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)

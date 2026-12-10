@@ -377,3 +377,77 @@ def test_replace_header_leaves_the_rest_of_the_source_alone():
     assert once == "; @sim out_base=1\n" + body
     assert replace_header(once, "; @sim out_base=2") == "; @sim out_base=2\n" + body
     assert replace_header(once, "") == body
+
+
+# -- stalls ------------------------------------------------------------------------------- #
+
+
+def stalls(s):
+    return [t.stalled for t in s.trace]
+
+
+def test_one_instruction_programs_show_stalls():
+    s = make("out pins, 8", out_count=8, autopull=True, pull_threshold=8)
+    s.run_cycles(3)
+    assert stalls(s) == [True] * 3  # nothing to send
+    s.push_tx(0xAB)
+    s.run_cycles(2)
+    assert stalls(s)[3:] == [True, False] and s.state.pin_values & 0xFF == 0xAB
+    for src in ("pull block", "wait 1 gpio 3"):
+        s = make(src, outputs_init=False)
+        s.run_cycles(2)
+        s.push_tx(1)
+        s.set_input(3, 1)
+        s.run_cycles(1)
+        assert stalls(s) == [True, True, False], src
+    s = make("push block")
+    s.auto_drain = False
+    s.run_cycles(6)
+    assert stalls(s) == [False] * 4 + [True] * 2
+
+
+def test_jumping_to_itself_is_not_a_stall():
+    s = make("out pc, 1\nnop", autopull=True, init_osr=0xFFFFFFFE)
+    s.run_cycles(1)
+    assert s.state.program_counter == 0 and stalls(s) == [False]
+
+
+def test_stall_conditions_agree_with_the_emulator():
+    """Away from self-loops the emulator's PC stands still exactly when an instruction stalls."""
+    sources = ["pull", "pull noblock", "pull ifempty", "push", "push noblock", "push iffull", "out x, 8",
+               "in x, 8", "in x, 32", "wait 1 gpio 3", "wait 0 pin 3", "set x, 1", "mov x, y"]
+    seen = set()
+    for src in sources:
+        for auto in (False, True):
+            for tx in (0, 2):
+                s = make(f"nop\n{src}\n{src}\nnop", outputs_init=False, autopull=auto, autopush=auto,
+                         pull_threshold=8, push_threshold=8)
+                s.auto_drain = False
+                s.set_driver(3, Wave(6))
+                for i in range(tx):
+                    s.push_tx(i)
+                for _ in range(40):
+                    pc = s.state.program_counter
+                    s.step()
+                    stood_still = s.state.program_counter == pc
+                    assert s.trace[-1].stalled == stood_still, (src, auto, tx, s.clock)
+                    seen.add((src, stood_still))
+    assert {src for src, still in seen if still} >= {"pull", "push", "out x, 8", "in x, 8", "wait 1 gpio 3", "wait 0 pin 3"}
+
+
+# -- clock drivers ------------------------------------------------------------------------ #
+
+
+def test_clock_driver_keeps_odd_periods():
+    assert [Wave(5).level(c) for c in range(10)] == [0, 0, 0, 1, 1] * 2
+    assert [Wave(3).level(c) for c in range(6)] == [0, 0, 1] * 2
+    assert [Wave(4).level(c) for c in range(8)] == [0, 0, 1, 1] * 2
+
+
+def test_clock_driver_edges_match_its_levels():
+    for period in range(1, 10):
+        for phase in range(12):
+            w = Wave(period, phase)
+            for t0 in range(12):
+                changes = [t for t in range(t0 + 1, t0 + 30) if w.level(t) != w.level(t - 1)]
+                assert w.edges(t0, t0 + 29) == changes, (period, phase, t0)

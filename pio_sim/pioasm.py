@@ -507,7 +507,7 @@ class _Assembler:
             if not 0 <= side_val < (1 << ss.count):
                 raise AsmError(f"Side-set value {side_val} needs more than {ss.count} bit(s)", line)
         if side_val is None and ss.count and not ss.optional:
-            side_val = 0  # non-optional side-set: omitted means 0
+            raise AsmError("'side' is required on every instruction unless .side_set is 'opt'", line)
 
         if side_val is None:
             side_field = 0
