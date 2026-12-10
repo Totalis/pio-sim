@@ -524,7 +524,7 @@ class Session:
                 dirs=after.pin_directions,
                 x=after.x_register,
                 y=after.y_register,
-                stalled=self._stalls(ins.opcode, before),
+                stalled=self._stalls(ins.opcode, before, after),
                 delay=0,
                 delay_total=delay,
             )
@@ -594,7 +594,7 @@ class Session:
         if major == 5:  # the library writes MOV PINS to GPIO0..31; hardware uses the OUT mapping
             return update_bits_32(latch, after.pin_values, c.out_base, c.out_count)
         if major == 3:
-            if self._stalls(opcode, before):
+            if self._stalls(opcode, before, after):
                 return latch  # nothing was written
             mask = pin_mask(c.out_base, c.out_count)
         else:
@@ -616,8 +616,8 @@ class Session:
             return replace(state, pin_directions=update_bits_32(state.pin_directions, fld, base, ss.count)), latch
         return state, update_bits_32(latch, fld, base, ss.count)
 
-    def _stalls(self, opcode: int, before: pioemu.State) -> bool:
-        """Does this instruction stall when run from ``before``? These are ``pioemu``'s own stall
+    def _stalls(self, opcode: int, before: pioemu.State, after: pioemu.State) -> bool:
+        """Did this instruction stall when run from ``before``? These are ``pioemu``'s own stall
         conditions. An unchanged PC would not do as a test: an instruction that wraps or jumps
         to itself leaves the PC alone when it completes, too."""
         major, low, c = (opcode >> 13) & 7, opcode & 0xFF, self.config
@@ -626,7 +626,9 @@ class Session:
         if major == 1:  # WAIT
             return (before.pin_values >> (low & 0x1F)) & 1 != low >> 7
         if major == 2:  # IN
-            return c.autopush and isr.counter >= c.push_threshold and rx_full
+            # An IN that completes always builds a new ISR. Which IN stalls on a full FIFO (the
+            # one that fills the ISR, or the one after) depends on the version of ``pioemu``.
+            return c.autopush and after.input_shift_register is isr
         if major == 3:  # OUT
             return c.autopull and osr.counter >= c.pull_threshold
         if major == 4:
