@@ -1,0 +1,951 @@
+"""Main application window."""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from typing import Dict, List, Optional
+
+from PySide6.QtCore import QElapsedTimer, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QTabWidget,
+    QToolBar,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import simfile, theme as T
+from .dialogs import ClockDialog, PatternDialog
+from .editor import CodeEditor
+from .engine import FIFO_DEPTH, Pattern, Session, SMConfig, Wave
+from .examples import DEFAULT_EXAMPLE, EXAMPLES
+from .pioasm import assemble
+from .tables import ListingTable, TraceView
+from .waveform import WaveformView
+from .widgets import Card, ConfigPanel, FifoView, PinGrid, RegistersCard, dim_label, mono_label
+
+SPEEDS = [
+    ("1 cycle/s", 1),
+    ("4 cycles/s", 4),
+    ("16 cycles/s", 16),
+    ("64 cycles/s", 64),
+    ("256 cycles/s", 256),
+    ("1k cycles/s", 1000),
+    ("4k cycles/s", 4000),
+    ("16k cycles/s", 16000),
+    ("Max", 0),
+]
+DEFAULT_SPEED_INDEX = 4
+
+ABOUT = """<h3>PIO Simulator</h3>
+<p>A front end for the <a href="https://pypi.org/project/rp2040-pio-emulator/">rp2040-pio-emulator</a>
+library (<code>pioemu</code>). PIO assembly is assembled here and executed by <code>pioemu</code>.</p>
+<p><b>Timing.</b> A pin written by an instruction changes at the start of the cycle the instruction
+executes in, and holds through its delay cycles. A stalled instruction (WAIT, blocking PULL/PUSH,
+autopull/autopush) shows as one stall cycle per row.</p>
+<p><b>One state machine</b> is simulated (not a whole PIO block). The emulator's limits apply:</p>
+<ul>
+<li>IRQ, WAIT IRQ, MOV bit-reverse, MOV to PINDIRS/EXEC, MOV STATUS and OUT EXEC are not supported;
+the simulation halts and tells you where.</li>
+<li>IN/WAIT/JMP PIN/MOV PINS use absolute GPIO numbers (no IN base, no pin-set wrapping past GPIO31).</li>
+<li><code>.wrap</code> after instruction 0 in a multi-instruction program is treated as end-of-program.</li>
+<li>Input pins are sampled once per instruction, so a clock that changes inside a long delay is
+seen at the next instruction boundary.</li>
+</ul>
+<p>Side-set (including <code>opt</code> and <code>pindirs</code>) is applied by this front end.</p>"""
+
+
+class Chip(QLabel):
+    COLORS = {"ok": T.GREEN, "run": T.ACCENT, "pause": T.DIM, "stall": T.AMBER, "halt": T.RED, "err": T.RED, "delay": T.DELAY}
+
+    def __init__(self, text="", kind="pause"):
+        super().__init__()
+        self.set(text, kind)
+
+    def set(self, text: str, kind: str):
+        c = self.COLORS[kind]
+        q = T.qc(c)
+        self.setText(text)
+        self.setStyleSheet(
+            f"color: {c}; background: rgba({q.red()},{q.green()},{q.blue()},0.13); border: 1px solid {c};"
+            "border-radius: 9px; padding: 1px 10px; font-weight: 600; font-size: 11px;"
+        )
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("PIO Simulator")
+        self.resize(1600, 960)
+        self.path: Optional[str] = None
+        self.setup = simfile.SimSetup()
+        self._loading = False
+        self._running = False
+        self._budget = 0.0
+        self._skip_bp_once = False
+        self._stop_clock: Optional[int] = None
+        self._bp_addrs: set = set()
+        self._rx_shown = 0
+        self._last_res = None
+        self._elapsed = QElapsedTimer()
+
+        res = assemble(EXAMPLES[DEFAULT_EXAMPLE])
+        setup, _ = simfile.parse(res.sim_directives)
+        self.session = Session(res.program, setup.config)
+
+        self._build_ui()
+        self._build_actions()
+        self._load_source(EXAMPLES[DEFAULT_EXAMPLE])
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(16)
+        self.timer.timeout.connect(self._tick)
+        self.asm_timer = QTimer(self)
+        self.asm_timer.setSingleShot(True)
+        self.asm_timer.setInterval(300)
+        self.asm_timer.timeout.connect(self._assemble)
+
+    # ------------------------------------------------------------------ UI --
+    def _build_ui(self):
+        self.editor = CodeEditor()
+        self.editor.textChanged.connect(self._text_changed)
+        self.editor.breakpointsChanged.connect(self._breakpoints_changed)
+
+        self.problems = QListWidget()
+        self.problems.setMaximumHeight(120)
+        self.problems.itemDoubleClicked.connect(lambda it: it.data(Qt.UserRole) and self.editor.goto_line(it.data(Qt.UserRole)))
+
+        # left column --------------------------------------------------------
+        head = QFrame()
+        head.setStyleSheet(f"background: {T.PANEL}; border-bottom: 1px solid {T.BORDER};")
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(14, 7, 14, 7)
+        self.file_label = QLabel("untitled.pio")
+        self.file_label.setStyleSheet("font-weight: 600;")
+        self.asm_chip = Chip("OK", "ok")
+        hl.addWidget(self.file_label)
+        hl.addStretch(1)
+        hl.addWidget(self.asm_chip)
+
+        left_split = QSplitter(Qt.Vertical)
+        editor_box = QWidget()
+        eb = QVBoxLayout(editor_box)
+        eb.setContentsMargins(0, 0, 0, 0)
+        eb.setSpacing(0)
+        eb.addWidget(head)
+        eb.addWidget(self.editor, 1)
+        left_split.addWidget(editor_box)
+        left_split.addWidget(self.problems)
+        left_split.setStretchFactor(0, 1)
+        left_split.setSizes([620, 90])
+
+        # right column: State / Config tabs -----------------------------------
+        self.machine = Card("Machine")
+        self.status_chip = Chip("PAUSED", "pause")
+        self.clock_lbl = mono_label("clock 0", 11, T.TEXT, True)
+        top = QHBoxLayout()
+        top.addWidget(self.status_chip)
+        top.addSpacing(8)
+        top.addWidget(self.clock_lbl)
+        top.addStretch(1)
+        self.machine.body.addLayout(top)
+        self.next_lbl = mono_label("", 10.5, T.TEXT)
+        self.next_lbl.setWordWrap(True)
+        self.machine.body.addWidget(self.next_lbl)
+        self.hint_lbl = QLabel("")
+        self.hint_lbl.setWordWrap(True)
+        self.hint_lbl.setTextFormat(Qt.RichText)
+        self.hint_lbl.hide()
+        self.machine.body.addWidget(self.hint_lbl)
+        self.halt_lbl = QLabel("")
+        self.halt_lbl.setWordWrap(True)
+        self.halt_lbl.setStyleSheet(f"color: {T.RED};")
+        self.halt_lbl.hide()
+        self.machine.body.addWidget(self.halt_lbl)
+
+        self.regs = RegistersCard()
+        self.regs.bitFlipped.connect(self._flip_bit)
+
+        self.fifos = Card("FIFOs")
+        self.tx_view = FifoView(T.ACCENT)
+        self.rx_view = FifoView(T.VIOLET)
+        self.tx_entry = QLineEdit()
+        self.tx_entry.setPlaceholderText("value (dec / 0x.. / 0b..)")
+        self.tx_entry.returnPressed.connect(self._push_tx)
+        b_push = QPushButton("Push")
+        b_push.clicked.connect(self._push_tx)
+        b_txclear = QPushButton("Clear")
+        b_txclear.clicked.connect(lambda: (self.session.clear_tx(), self._refresh()))
+        self.tx_queue_edit = QLineEdit()
+        self.tx_queue_edit.setPlaceholderText("feed queue, e.g. 0x55, 0x41")
+        self.tx_queue_edit.textChanged.connect(self._tx_queue_changed)
+        self.tx_queue_edit.setFont(T.mono(9.5))
+        self.auto_feed = QCheckBox("Auto-feed queue into TX FIFO")
+        self.auto_feed.setChecked(True)
+        self.auto_feed.toggled.connect(lambda on: setattr(self.session, "auto_feed", on))
+        self.queue_lbl = dim_label("")
+
+        row = QHBoxLayout()
+        row.addWidget(dim_label("TX FIFO  →  OSR"))
+        row.addStretch(1)
+        self.fifos.body.addLayout(row)
+        self.fifos.body.addWidget(self.tx_view)
+        r = QHBoxLayout()
+        r.addWidget(self.tx_entry, 1)
+        r.addWidget(b_push)
+        r.addWidget(b_txclear)
+        self.fifos.body.addLayout(r)
+        self.fifos.body.addWidget(self.tx_queue_edit)
+        qr = QHBoxLayout()
+        qr.addWidget(self.auto_feed)
+        qr.addStretch(1)
+        qr.addWidget(self.queue_lbl)
+        self.fifos.body.addLayout(qr)
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background: {T.BORDER};")
+        self.fifos.body.addWidget(sep)
+        self.fifos.body.addWidget(dim_label("RX FIFO  ←  ISR"))
+        self.fifos.body.addWidget(self.rx_view)
+        r2 = QHBoxLayout()
+        b_pop = QPushButton("Pop")
+        b_pop.clicked.connect(lambda: (self.session.pop_rx(), self._refresh()))
+        b_rxclear = QPushButton("Clear log")
+        b_rxclear.clicked.connect(self._clear_rx_log)
+        self.auto_drain = QCheckBox("Auto-drain RX into log")
+        self.auto_drain.setChecked(True)
+        self.auto_drain.toggled.connect(lambda on: setattr(self.session, "auto_drain", on))
+        r2.addWidget(self.auto_drain)
+        r2.addStretch(1)
+        r2.addWidget(b_pop)
+        r2.addWidget(b_rxclear)
+        self.fifos.body.addLayout(r2)
+        self.rx_list = QListWidget()
+        self.rx_list.setFont(T.mono(9.5))
+        self.rx_list.setFixedHeight(84)
+        self.rx_list.setStyleSheet(f"background: {T.BG}; border: 1px solid {T.BORDER}; border-radius: 6px;")
+        self.fifos.body.addWidget(self.rx_list)
+
+        self.gpio = Card("GPIO")
+        self.pins = PinGrid()
+        self.pins.pinToggled.connect(self._toggle_input)
+        self.pins.driveRequested.connect(self._drive_requested)
+        self.pins.waveToggled.connect(lambda n: self.wave.toggle_pin(n))
+        self.gpio.body.addWidget(self.pins)
+        legend = dim_label(
+            "■ green = output   ■ blue = input (click to toggle)   ~ driven   ● plotted     "
+            "O=OUT  S=SET  D=side-set  J=JMP pin"
+        )
+        legend.setStyleSheet(f"color: {T.FAINT}; font-size: 11px;")
+        legend.setWordWrap(True)
+        self.gpio.body.addWidget(legend)
+
+        def scroller(widgets):
+            page = QWidget()
+            lay = QVBoxLayout(page)
+            lay.setContentsMargins(12, 12, 12, 12)
+            lay.setSpacing(12)
+            for wdg in widgets:
+                lay.addWidget(wdg)
+            lay.addStretch(1)
+            sc = QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setWidget(page)
+            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            return sc
+
+        self.config = ConfigPanel()
+        self.config.changed.connect(self._config_changed)
+
+        mid_scroll = scroller([self.machine, self.regs])
+        self.right_tabs = QTabWidget()
+        self.right_tabs.addTab(scroller([self.fifos, self.gpio]), "FIFOs && GPIO")
+        self.right_tabs.addTab(scroller([self.config]), "State machine config")
+
+        top_split = QSplitter(Qt.Horizontal)
+        top_split.addWidget(left_split)
+        top_split.addWidget(mid_scroll)
+        top_split.addWidget(self.right_tabs)
+        top_split.setStretchFactor(0, 4)
+        top_split.setStretchFactor(1, 3)
+        top_split.setStretchFactor(2, 3)
+        top_split.setSizes([640, 470, 490])
+
+        # bottom tabs -------------------------------------------------------------
+        self.wave = WaveformView(lambda: self.session)
+        self.wave.pinsChanged.connect(self._refresh_pins)
+        self.trace = TraceView(lambda: self.session)
+        self.listing = ListingTable()
+        self.bottom_tabs = QTabWidget()
+        self.bottom_tabs.addTab(self.wave, "Waveform")
+        self.bottom_tabs.addTab(self.trace, "Execution trace")
+        self.bottom_tabs.addTab(self.listing, "Assembled program")
+
+        main_split = QSplitter(Qt.Vertical)
+        main_split.addWidget(top_split)
+        main_split.addWidget(self.bottom_tabs)
+        main_split.setStretchFactor(0, 3)
+        main_split.setStretchFactor(1, 2)
+        main_split.setSizes([600, 340])
+        self.setCentralWidget(main_split)
+
+        self.status_msg = QLabel("")
+        self.statusBar().addWidget(self.status_msg, 1)
+        self.pc_status = QLabel("")
+        self.statusBar().addPermanentWidget(self.pc_status)
+
+    def _build_actions(self):
+        def act(text, slot, shortcut=None, tip=""):
+            a = QAction(text, self)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+            a.setToolTip(f"{tip} ({shortcut})" if shortcut and tip else tip or text)
+            a.triggered.connect(slot)
+            return a
+
+        self.a_run = act("▶  Run", self._toggle_run, "F5", "Run / pause")
+        self.a_step = act("Step cycle", self._step_once, "F10", "Advance one clock cycle (an instruction, a stall, or one delay cycle)")
+        self.a_stepi = act("Step instr", self._step_instruction, "F11", "Execute one whole instruction, including its delay cycles")
+        self.a_back = act("Back", self._step_back, "Shift+F10", "Undo one clock cycle")
+        self.a_reset = act("Reset", self._reset, "Ctrl+R", "Reset the state machine")
+        self.a_runfor = act("Run for N cycles…", self._run_for, "Ctrl+Shift+R")
+        self.a_bp = act("Toggle breakpoint on line", self._toggle_bp_at_cursor, "F9")
+        self.a_open = act("Open…", self._open, "Ctrl+O")
+        self.a_save = act("Save", self._save, "Ctrl+S")
+        self.a_saveas = act("Save as…", lambda: self._save(as_new=True), "Ctrl+Shift+S")
+        self.a_vcd = act("Export waveform as VCD…", self._export_vcd)
+        self.a_csv = act("Export trace as CSV…", self._export_csv)
+        self.a_about = act("About && limitations", self._about)
+        self.a_quit = act("Quit", self.close, "Ctrl+Q")
+        for a in (self.a_run, self.a_step, self.a_stepi, self.a_back, self.a_reset, self.a_bp, self.a_runfor):
+            self.addAction(a)
+
+        tb = QToolBar("Run")
+        tb.setMovable(False)
+        tb.setIconSize(QSize(16, 16))
+        tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.addToolBar(tb)
+        tb.addAction(self.a_run)
+        tb.addAction(self.a_back)
+        tb.addAction(self.a_step)
+        tb.addAction(self.a_stepi)
+        tb.addAction(self.a_reset)
+        self.run_btn = tb.widgetForAction(self.a_run)
+        self.run_btn.setObjectName("primary")
+        tb.addSeparator()
+        tb.addWidget(QLabel("  Speed "))
+        self.speed = QComboBox()
+        for label, v in SPEEDS:
+            self.speed.addItem(label, v)
+        self.speed.setCurrentIndex(DEFAULT_SPEED_INDEX)
+        tb.addWidget(self.speed)
+        tb.addSeparator()
+        ex = QToolButton()
+        ex.setText("Examples ▾")
+        ex.setPopupMode(QToolButton.InstantPopup)
+        from PySide6.QtWidgets import QMenu
+
+        m = QMenu(ex)
+        for name in EXAMPLES:
+            m.addAction(name, lambda n=name: self._load_example(n))
+        ex.setMenu(m)
+        tb.addWidget(ex)
+        tb.addAction(self.a_open)
+        tb.addAction(self.a_save)
+
+        menu = self.menuBar()
+        fm = menu.addMenu("&File")
+        fm.addAction(self.a_open)
+        fm.addAction(self.a_save)
+        fm.addAction(self.a_saveas)
+        fm.addSeparator()
+        exm = fm.addMenu("Load example")
+        for name in EXAMPLES:
+            exm.addAction(name, lambda n=name: self._load_example(n))
+        fm.addSeparator()
+        fm.addAction(self.a_vcd)
+        fm.addAction(self.a_csv)
+        fm.addSeparator()
+        fm.addAction(self.a_quit)
+        rm = menu.addMenu("&Run")
+        for a in (self.a_run, self.a_step, self.a_stepi, self.a_back, self.a_reset, self.a_runfor):
+            rm.addAction(a)
+        rm.addSeparator()
+        rm.addAction(self.a_bp)
+        hm = menu.addMenu("&Help")
+        hm.addAction(self.a_about)
+
+    # --------------------------------------------------------------- loading --
+    def _load_example(self, name: str):
+        if not self._confirm_discard():
+            return
+        self.path = None
+        self._load_source(EXAMPLES[name], title=name)
+
+    def _load_source(self, text: str, title: Optional[str] = None):
+        self._stop()
+        self._loading = True
+        self.editor.setPlainText(text)
+        self.editor.document().setModified(False)
+        self._loading = False
+        self.file_label.setText(title or (os.path.basename(self.path) if self.path else "untitled.pio"))
+        self.editor.breakpoint_lines.clear()
+        res = assemble(text)
+        self._apply_result(res, load_sim=True)
+
+    def _text_changed(self):
+        if self._loading:
+            return
+        self._stop()
+        self.asm_timer.start()
+        self._update_title()
+
+    def _assemble(self):
+        self._apply_result(assemble(self.editor.toPlainText()), load_sim=False)
+
+    def _apply_result(self, res, load_sim: bool):
+        self._last_res = res
+        if res.ok:
+            prog = res.program
+            cur = self.session.program
+            same = (
+                cur.opcodes == prog.opcodes
+                and (cur.wrap_target, cur.wrap_top) == (prog.wrap_target, prog.wrap_top)
+                and cur.side_set == prog.side_set
+            )
+            if load_sim:
+                setup, probs = simfile.parse(res.sim_directives)
+                self.setup = setup
+                self.session.config = setup.config
+                self.session.tx_queue = list(setup.tx)
+                self.session.load_inputs(setup.static_inputs, setup.drivers)
+                self.config.load(setup.config)
+                self._lock_queue_edit(", ".join(f"0x{w:X}" for w in setup.tx))
+                self.session.set_program(prog)
+                self._reset_views()
+                for pr in probs:
+                    self.status_msg.setText(pr)
+            elif same:
+                self.session.program = prog
+            else:
+                self.session.set_program(prog)
+                self._reset_views()
+            self.listing.load(prog)
+            self.editor.set_valid_lines(prog.line_to_addr().keys())
+            self.editor.set_addr_map({i.line: i.addr for i in prog.instructions})
+            self._breakpoints_changed()
+        self._update_problems()
+        self._set_controls_enabled(res.ok)
+        self._refresh()
+
+    def _reset_views(self):
+        self.wave.reset(self._mapped_mask())
+        self._rx_shown = 0
+        self.rx_list.clear()
+        self.trace.model_.sync()
+
+    def _mapped_mask(self) -> int:
+        from .engine import pin_mask
+
+        c = self.session.config
+        return pin_mask(c.out_base, c.out_count) | pin_mask(c.set_base, c.set_count) | pin_mask(
+            c.sideset_base, self.session.program.side_set.count
+        )
+
+    def _update_problems(self):
+        res = self._last_res
+        self.problems.clear()
+        diag: Dict[int, str] = {}
+        items = [(d.line, d.severity, d.message) for d in res.diagnostics]
+        if res.ok:
+            items += [(ln, "warning", m) for ln, m in self.session.config_warnings()]
+        for line, sev, msg in items:
+            if line:
+                diag[line] = "error" if sev == "error" or diag.get(line) == "error" else "warning"
+            it = QListWidgetItem(("✖  " if sev == "error" else "⚠  ") + (f"line {line}: " if line else "") + msg)
+            it.setForeground(T.qc(T.RED if sev == "error" else T.AMBER))
+            it.setData(Qt.UserRole, line)
+            self.problems.addItem(it)
+        if not items:
+            it = QListWidgetItem("✓  No problems")
+            it.setForeground(T.qc(T.GREEN))
+            self.problems.addItem(it)
+        self.editor.set_diagnostics(diag)
+        n_err = len(res.errors)
+        if res.ok:
+            self.asm_chip.set(f"{len(res.program)} instr · assembled", "ok")
+        else:
+            self.asm_chip.set(f"{n_err} error{'s' if n_err != 1 else ''}", "err")
+
+    def _set_controls_enabled(self, ok: bool):
+        for a in (self.a_run, self.a_step, self.a_stepi, self.a_back, self.a_runfor):
+            a.setEnabled(ok)
+
+    # ---------------------------------------------------------------- running --
+    def _toggle_run(self):
+        if self._running:
+            self._stop()
+            self._refresh()
+        else:
+            self._start()
+
+    def _start(self, stop_clock: Optional[int] = None):
+        if self.session.halted or not (self._last_res and self._last_res.ok):
+            return
+        self._running = True
+        self._stop_clock = stop_clock
+        self._skip_bp_once = True
+        self._budget = 0.0
+        self._elapsed.start()
+        self.timer.start()
+        self._set_run_button()
+        self._refresh()
+
+    def _stop(self):
+        was = self._running
+        self._running = False
+        if hasattr(self, "timer"):
+            self.timer.stop()
+        self._stop_clock = None
+        self._set_run_button()
+        return was
+
+    def _set_run_button(self):
+        self.a_run.setText("⏸  Pause" if self._running else "▶  Run")
+        self.run_btn.setObjectName("danger" if self._running else "primary")
+        self.run_btn.style().unpolish(self.run_btn)
+        self.run_btn.style().polish(self.run_btn)
+
+    def _tick(self):
+        s = self.session
+        dt = self._elapsed.restart() / 1000.0
+        cps = self.speed.currentData()
+        reason = None
+        if cps == 0:
+            deadline = time.perf_counter() + 0.012
+            while time.perf_counter() < deadline:
+                reason = self._advance_one()
+                if reason:
+                    break
+        else:
+            self._budget = min(self._budget + cps * dt, max(cps * 0.25, 40))
+            while self._budget >= 1:
+                c0 = s.clock
+                reason = self._advance_one()
+                self._budget -= s.clock - c0
+                if reason:
+                    break
+        if reason:
+            self._stop()
+            if reason == "halted":
+                self.status_msg.setText(s.halted or "")
+            elif reason == "breakpoint":
+                ins = s.current_instruction()
+                self.status_msg.setText(f"Breakpoint at line {ins.line if ins else '?'}")
+            elif reason == "done":
+                self.status_msg.setText(f"Ran to clock {s.clock}")
+        self._refresh()
+
+    def _advance_one(self) -> Optional[str]:
+        s = self.session
+        if self._stop_clock is not None and s.clock >= self._stop_clock:
+            return "done"
+        if not self._skip_bp_once and s.delay_left == 0 and s.state.program_counter in self._bp_addrs:
+            return "breakpoint"
+        self._skip_bp_once = False
+        if not s.step():
+            return "halted"
+        return None
+
+    def _step_once(self):
+        self._stop()
+        self.session.step()
+        if self.session.halted:
+            self.status_msg.setText(self.session.halted)
+        else:
+            self.status_msg.setText("")
+        self._refresh()
+
+    def _step_instruction(self):
+        """Step one whole instruction: finish any delay in progress, then execute the next
+        instruction and run out its delay."""
+        self._stop()
+        s = self.session
+        while s.delay_left and s.step():
+            pass
+        if s.step():
+            while s.delay_left and s.step():
+                pass
+        self.status_msg.setText(s.halted or "")
+        self._refresh()
+
+    def _step_back(self):
+        self._stop()
+        if not self.session.step_back():
+            self.status_msg.setText("Already at the start")
+        self._refresh()
+
+    def _reset(self):
+        self._stop()
+        self.session.reset()
+        self._reset_views()
+        self.status_msg.setText("Reset")
+        self._refresh()
+
+    def _run_for(self):
+        n, ok = QInputDialog.getInt(self, "Run for N cycles", "Cycles:", 200, 1, 100_000_000)
+        if ok:
+            self._start(stop_clock=self.session.clock + n)
+
+    # --------------------------------------------------------------- breakpoints --
+    def _breakpoints_changed(self):
+        l2a = self.session.program.line_to_addr()
+        self._bp_addrs = {l2a[l] for l in self.editor.breakpoint_lines if l in l2a}
+
+    def _toggle_bp_at_cursor(self):
+        line = self.editor.textCursor().blockNumber() + 1
+        if line in self.editor.breakpoint_lines:
+            self.editor.breakpoint_lines.discard(line)
+        elif line in self.editor.valid_lines:
+            self.editor.breakpoint_lines.add(line)
+        self.editor.gutter.update()
+        self.editor._refresh_selections()
+        self._breakpoints_changed()
+
+    # ------------------------------------------------------- state-machine config --
+    def _config_changed(self):
+        self._stop()
+        self.session.config = self.config.to_config(self.session.config)
+        self.session.reset()
+        self._reset_views()
+        if self._last_res and self._last_res.ok:
+            self._update_problems()
+        self._refresh()
+
+    # --------------------------------------------------------------------- FIFOs --
+    def _parse_int(self, text: str) -> Optional[int]:
+        try:
+            return int(text.strip().replace("_", ""), 0)
+        except ValueError:
+            return None
+
+    def _push_tx(self):
+        v = self._parse_int(self.tx_entry.text())
+        if v is None:
+            self.status_msg.setText("Enter a number such as 42, 0x2A or 0b101010")
+            return
+        if not self.session.push_tx(v):
+            self.status_msg.setText(f"TX FIFO is full ({FIFO_DEPTH} entries)")
+        else:
+            self.tx_entry.clear()
+        self._refresh()
+
+    def _lock_queue_edit(self, text: str):
+        self.tx_queue_edit.blockSignals(True)
+        self.tx_queue_edit.setText(text)
+        self.tx_queue_edit.blockSignals(False)
+        self._tx_queue_changed(text)
+
+    def _tx_queue_changed(self, text: str):
+        words, ok = [], True
+        for part in text.replace("[", "").replace("]", "").split(","):
+            if part.strip():
+                v = self._parse_int(part)
+                if v is None:
+                    ok = False
+                else:
+                    words.append(v & 0xFFFFFFFF)
+        self.tx_queue_edit.setStyleSheet("" if ok else f"border-color: {T.RED};")
+        if ok:
+            self.session.tx_queue = words
+            self.setup.tx = words
+        self._refresh_queue_label()
+
+    def _refresh_queue_label(self):
+        n = len(self.session.tx_queue)
+        self.queue_lbl.setText(f"{min(self.session.tx_pos, n)}/{n} fed" if n else "")
+
+    def _clear_rx_log(self):
+        self.session.rx_log.clear()
+        self.session._replace_top(rx_len=0)
+        self.rx_list.clear()
+        self._rx_shown = 0
+
+    # ---------------------------------------------------------------- registers --
+    def _flip_bit(self, key: str, bit: int):
+        if self._running:
+            return
+        st = self.session.state
+        cur = {
+            "x": st.x_register,
+            "y": st.y_register,
+            "isr": st.input_shift_register.contents,
+            "osr": st.output_shift_register.contents,
+        }[key]
+        self.session.set_register(key, cur ^ (1 << bit))
+        self._refresh()
+
+    # --------------------------------------------------------------------- GPIO --
+    def _toggle_input(self, pin: int):
+        if pin in self.session.drivers:
+            self.status_msg.setText(f"GPIO{pin} is driven by a clock/pattern — right-click to stop driving it")
+            return
+        self.session.toggle_input(pin)
+        self.setup.static_inputs = self.session.input_levels
+        self._refresh()
+
+    def _drive_requested(self, pin: int, kind: str):
+        s = self.session
+        if kind == "none":
+            s.clear_driver(pin)
+        else:
+            dlg = (ClockDialog if kind == "clock" else PatternDialog)(pin, s.drivers.get(pin), self)
+            if dlg.exec():
+                s.set_driver(pin, dlg.result_driver())
+        self.setup.drivers = dict(s.drivers)
+        self.setup.static_inputs = s.input_levels
+        self._refresh()
+
+    # -------------------------------------------------------------------- files --
+    def _confirm_discard(self) -> bool:
+        if not self.editor.document().isModified():
+            return True
+        r = QMessageBox.question(
+            self, "Unsaved changes", "Discard unsaved changes?", QMessageBox.Discard | QMessageBox.Cancel
+        )
+        return r == QMessageBox.Discard
+
+    def _open(self):
+        if not self._confirm_discard():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Open PIO program", "", "PIO programs (*.pio *.txt *.s);;All files (*)")
+        if path:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+            except OSError as e:
+                QMessageBox.warning(self, "Open failed", str(e))
+                return
+            self.path = path
+            self._load_source(text)
+
+    def _current_setup(self) -> simfile.SimSetup:
+        s = self.session
+        return simfile.SimSetup(s.config, list(s.tx_queue), dict(s.drivers), s.input_levels)
+
+    def _save(self, as_new: bool = False):
+        path = self.path
+        if as_new or not path:
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Save PIO program", self.path or "program.pio", "PIO programs (*.pio);;All files (*)"
+            )
+            if not path:
+                return
+        text = simfile.replace_header(self.editor.toPlainText(), simfile.format_header(self._current_setup()))
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError as e:
+            QMessageBox.warning(self, "Save failed", str(e))
+            return
+        if text != self.editor.toPlainText():
+            bar = self.editor.verticalScrollBar().value()
+            cur = self.editor.textCursor().position()
+            self._loading = True
+            self.editor.setPlainText(text)
+            self._loading = False
+            c = self.editor.textCursor()
+            c.setPosition(min(cur, len(text)))
+            self.editor.setTextCursor(c)
+            self.editor.verticalScrollBar().setValue(bar)
+            self._assemble()
+        self.editor.document().setModified(False)
+        self.path = path
+        self.file_label.setText(os.path.basename(path))
+        self._update_title()
+        self.status_msg.setText(f"Saved {path}")
+
+    def _export_vcd(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export VCD", "pio.vcd", "Value change dump (*.vcd)")
+        if path:
+            pins = sorted(self.wave.shown_pins()) or list(range(32))
+            with open(path, "w") as f:
+                f.write(self.session.to_vcd(pins))
+            self.status_msg.setText(f"Wrote {path} (open with GTKWave or PulseView)")
+
+    def _export_csv(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export trace", "trace.csv", "CSV (*.csv)")
+        if path:
+            s = self.session
+            with open(path, "w") as f:
+                f.write("clock,cycles,pc,instruction,x,y,gpio,stalled\n")
+                for e in s.trace:
+                    text = s.program.instructions[e.pc].text.replace('"', "'") if e.pc < len(s.program) else ""
+                    f.write(f'{e.clock},{e.cycles},{e.pc},"{text}",{e.x},{e.y},0x{e.pins:08X},{int(e.stalled)}\n')
+            self.status_msg.setText(f"Wrote {path}")
+
+    def _about(self):
+        QMessageBox.about(self, "About PIO Simulator", ABOUT)
+
+    def _update_title(self):
+        name = os.path.basename(self.path) if self.path else self.file_label.text()
+        mod = "•" if self.editor.document().isModified() else ""
+        self.setWindowTitle(f"{mod}{name} — PIO Simulator")
+
+    def closeEvent(self, e):
+        if self._confirm_discard():
+            self._stop()
+            e.accept()
+        else:
+            e.ignore()
+
+    # ------------------------------------------------------------------ refresh --
+    def _pin_hint(self, ins) -> Optional[str]:
+        """What the next instruction would read from the pins, given the inputs set right now."""
+        s = self.session
+        values, _ = s.pin_view()
+        op = ins.opcode
+        major, low = (op >> 13) & 7, op & 0xFF
+        dim, hi = T.DIM, T.ACCENT
+
+        def b(v, n):
+            return f"0b{v & ((1 << n) - 1):0{n}b}"
+
+        if major == 2 and (low >> 5) & 7 == 0:  # IN PINS
+            n = (low & 0x1F) or 32
+            v = values & ((1 << n) - 1)
+            span = "GPIO0" if n == 1 else f"GPIO{n - 1}…GPIO0"
+            return (f"<span style='color:{dim}'>IN PINS would sample {span} =</span> "
+                    f"<b style='color:{hi}'>{b(v, n)}</b> <span style='color:{dim}'>(0x{v:X})</span>")
+        if major == 1 and ((low >> 5) & 3) < 2:  # WAIT GPIO / PIN
+            idx, pol = low & 0x1F, (low >> 7) & 1
+            lvl = (values >> idx) & 1
+            ok = lvl == pol
+            verdict = f"<b style='color:{T.GREEN}'>satisfied, proceeds</b>" if ok else f"<b style='color:{T.AMBER}'>not met, stalls</b>"
+            return f"<span style='color:{dim}'>WAIT: GPIO{idx} = {lvl}, needs {pol} →</span> {verdict}"
+        if major == 0 and (low >> 5) & 7 == 6:  # JMP PIN
+            pin = s.config.jmp_pin
+            lvl = (values >> pin) & 1
+            verdict = f"<b style='color:{hi}'>jump taken</b>" if lvl else "<b>not taken</b>"
+            return f"<span style='color:{dim}'>JMP PIN: GPIO{pin} = {lvl} →</span> {verdict}"
+        if major == 5 and (low & 7) == 0:  # MOV x, PINS
+            return f"<span style='color:{dim}'>MOV reads GPIO31…0 =</span> <b style='color:{hi}'>0x{values:08X}</b>"
+        return None
+
+    def _refresh_pins(self):
+        s = self.session
+        values, dirs = s.pin_view()
+        c = s.config
+        roles: Dict[int, str] = {}
+
+        def add(base, count, tag):
+            for p in range(base, min(32, base + count)):
+                roles[p] = roles.get(p, "") + tag
+
+        add(c.out_base, c.out_count, "O")
+        add(c.set_base, c.set_count, "S")
+        add(c.sideset_base, s.program.side_set.count, "D")
+        add(c.jmp_pin, 1, "J")
+        drivers = {}
+        for p, d in s.drivers.items():
+            drivers[p] = f"clock, period {d.period}" if isinstance(d, Wave) else f"pattern {d.bits}"
+        self.pins.set_state(values, dirs, roles, drivers, self.wave.shown_pins())
+
+    def _refresh(self):
+        s = self.session
+        st = s.state
+        prev = s.history[-2].state if len(s.history) > 1 else st
+        ins = s.current_instruction()
+        stalled = bool(s.trace and s.trace[-1].stalled)
+
+        if s.halted:
+            self.status_chip.set("HALTED", "halt")
+        elif s.delay_left:
+            k = s.delay_total - s.delay_left
+            self.status_chip.set(f"DELAY {k}/{s.delay_total}", "delay")
+        elif self._running:
+            self.status_chip.set("STALLED" if stalled else "RUNNING", "stall" if stalled else "run")
+        else:
+            self.status_chip.set("STALLED" if stalled else "PAUSED", "stall" if stalled else "pause")
+        self.clock_lbl.setText(f"clock {st.clock}")
+        if s.halted:
+            self.halt_lbl.setText(s.halted)
+            self.halt_lbl.show()
+        else:
+            self.halt_lbl.hide()
+        act = s.active_instruction()
+        if s.delay_left and act:
+            done = s.delay_total - s.delay_left
+            nxt = (f"<b>{ins.text}</b>" if ins else "outside program")
+            self.next_lbl.setText(
+                f"<span style='color:{T.DELAY}'>delaying after</span> <b>{act.text}</b> "
+                f"<span style='color:{T.DELAY}'>— delay cycle {done} of {s.delay_total}, "
+                f"{s.delay_left} left</span><br>"
+                f"<span style='color:{T.DIM}'>next: PC {st.program_counter} →</span> {nxt}"
+            )
+        elif ins:
+            self.next_lbl.setText(
+                f"<span style='color:{T.DIM}'>PC {st.program_counter} →</span> "
+                f"<b>{ins.text}</b>  <span style='color:{T.FAINT}'>0x{ins.opcode:04X}</span>"
+            )
+        else:
+            self.next_lbl.setText(f"PC {st.program_counter} (outside program)")
+        hint = self._pin_hint(ins) if ins else None
+        if hint and s.delay_left:
+            hint = (f"<span style='color:{T.FAINT}'>executes in {s.delay_left} cycle"
+                    f"{'s' if s.delay_left != 1 else ''}; if it ran now:</span><br>" + hint)
+        self.hint_lbl.setVisible(bool(hint))
+        self.hint_lbl.setText(hint or "")
+        self.pc_status.setText(f"clock {st.clock}   PC {st.program_counter}   steps {len(s.trace)}   ")
+
+        self.regs.update_from(st, prev)
+        self.tx_view.set_items(st.transmit_fifo)
+        self.rx_view.set_items(st.receive_fifo)
+        self._refresh_queue_label()
+        if len(s.rx_log) != self._rx_shown:
+            if len(s.rx_log) < self._rx_shown:
+                self.rx_list.clear()
+                self._rx_shown = 0
+            for clk, v in s.rx_log[self._rx_shown:]:
+                self.rx_list.addItem(f"clk {clk:<8} 0x{v:08X}   {v}")
+            self._rx_shown = len(s.rx_log)
+            self.rx_list.scrollToBottom()
+
+        self.editor.set_exec_line(act.line if act else 0, delay=bool(s.delay_left))
+        self.listing.highlight(act.addr if act else st.program_counter)
+        self.wave.refresh()
+        self.trace.refresh()
+        self._refresh_pins()
+
+
+def main(argv: Optional[List[str]] = None):
+    argv = list(sys.argv if argv is None else argv)
+    app = QApplication(argv)
+    app.setApplicationName("PIO Simulator")
+    T.apply_theme(app)
+    w = MainWindow()
+    w.show()
+    if len(argv) > 1 and os.path.exists(argv[1]):
+        w.path = argv[1]
+        with open(argv[1], encoding="utf-8") as f:
+            w._load_source(f.read())
+    sys.exit(app.exec())

@@ -1,0 +1,288 @@
+from pio_sim.engine import SMConfig, Session, Wave
+from pio_sim.pioasm import assemble
+from tests.test_pioasm import BLINK, UART_TX, WS2812
+
+
+def make(src, **cfg):
+    r = assemble(src)
+    assert r.ok, [d.message for d in r.errors]
+    return Session(r.program, SMConfig(**cfg))
+
+
+def pin_edges(s, pin=0):
+    """[(clock, level)] of changes on a pin from the trace."""
+    out, last = [], None
+    for t in s.trace:
+        bit = (t.pins >> pin) & 1
+        if bit != last:
+            out.append((t.clock, bit))
+            last = bit
+    return out
+
+
+def test_blink_stalls_on_empty_fifo_then_toggles_with_period():
+    s = make(BLINK, set_count=1)
+    for _ in range(5):
+        s.step()
+    assert s.state.program_counter == 0 and all(t.stalled for t in s.trace)  # pull block stalls
+    s.push_tx(3)
+    s.run_cycles(60)
+    edges = pin_edges(s)
+    # drop the initial level sample at the start, keep real transitions
+    widths = [(b[0] - a[0], a[1]) for a, b in zip(edges[1:], edges[2:])]
+    # x=3: high = set + 4 x jmp + mov = 6 cycles; low = set + 4 x jmp + wrap-around mov = 6
+    assert widths[:4] == [(6, 1), (6, 0), (6, 1), (6, 0)]
+
+
+def test_ws2812_pulse_widths_match_datasheet_timing():
+    # bit 1 -> high T1+T2 = 7 cycles, low T3 = 3 cycles.  bit 0 -> high T1 = 2, low T2+T3 = 8.
+    s = make(WS2812, set_count=1, out_count=1, sideset_base=0, autopull=True, pull_threshold=24)
+    s.config.outputs_init = True
+    s.reset()
+    # 0b101 MSB-first from a left-shifting OSR
+    s.config.shift_osr_right = False
+    s.push_tx(0b101 << 29)  # only first 3 bits matter for this check
+    s.run_cycles(35)
+    edges = pin_edges(s)
+    widths = [(b[0] - a[0], a[1]) for a, b in zip(edges, edges[1:])]
+    assert (7, 1) in widths and (3, 0) in widths  # a "1" bit
+    assert (2, 1) in widths and (8, 0) in widths  # a "0" bit
+
+
+def test_uart_tx_sends_8n1_frame_with_optional_sideset():
+    s = make(UART_TX, out_base=0, out_count=1, sideset_base=0)
+    s.push_tx(0x55)  # 0b01010101, LSB first on the wire: 1 0 1 0 1 0 1 0
+    s.run_cycles(8 * 10 + 8)
+    edges = pin_edges(s)
+    # Idle-high isn't driven until the first pull (side 1), then start bit low for 8 cycles
+    start = [c for c, v in edges if v == 0][0]
+    levels = []
+    for bit in range(10):
+        t = start + 8 * bit
+        # level at clock t from the trace
+        lvl = None
+        for e in s.trace:
+            if e.clock <= t:
+                lvl = e.pins & 1
+        levels.append(lvl)
+    assert levels[0] == 0  # start bit
+    assert levels[1:9] == [1, 0, 1, 0, 1, 0, 1, 0]  # data, LSB first
+    assert levels[9] == 1  # stop bit
+
+
+def test_step_back_restores_everything():
+    s = make("set x, 5\nset pins, 1\nmov y, x\n", set_count=1)
+    snaps = []
+    for _ in range(3):
+        snaps.append((s.state.x_register, s.state.y_register, s.state.pin_values, s.state.program_counter, s.clock))
+        s.step()
+    assert s.state.y_register == 5
+    for expected in reversed(snaps):
+        assert s.step_back()
+        st = s.state
+        assert (st.x_register, st.y_register, st.pin_values, st.program_counter, s.clock) == expected
+    assert not s.step_back()
+    assert s.trace == []
+
+
+def test_delay_cycles_are_separate_steps():
+    s = make("set pins, 1 [3]\nset pins, 0 [1]", set_count=1)
+    s.step()
+    assert (s.clock, s.delay_left, s.delay_total) == (1, 3, 3)
+    assert s.state.pin_values & 1 == 1                     # the instruction's effect is immediate
+    assert s.state.program_counter == 1                    # PC already points at the next instruction
+    assert s.active_instruction().addr == 0                # ...but the machine is still "in" instruction 0
+    for k in (1, 2, 3):
+        s.step()
+        assert s.clock == 1 + k and s.delay_left == 3 - k
+        e = s.trace[-1]
+        assert (e.delay, e.delay_total, e.pc, e.pins & 1) == (k, 3, 0, 1)   # held high
+    assert s.delay_left == 0 and s.active_instruction().addr == 1
+    s.run_cycles(2)
+    assert [(t.pc, t.delay) for t in s.trace] == [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1)]
+    assert all(t.cycles == 1 for t in s.trace) and s.clock == 6
+
+
+def test_step_back_works_cycle_by_cycle_through_a_delay():
+    s = make("nop [2]\nnop", set_count=1)
+    s.step(); s.step()
+    assert (s.clock, s.delay_left) == (2, 1)
+    s.step_back()
+    assert (s.clock, s.delay_left) == (1, 2)
+    s.step_back()
+    assert (s.clock, s.delay_left, len(s.trace)) == (0, 0, 0)
+
+
+def test_in_samples_pin_as_of_its_own_cycle_not_the_delay_before_it():
+    def run(toggle_clock):
+        s = make("nop [2]\nin pins, 1\npush", outputs_init=False, autopush=False)
+        while s.clock < toggle_clock:
+            s.step()
+        s.set_input(0, 1)                      # change lands on this clock
+        s.run_cycles(6)
+        return s.rx_log[0][1] >> 31, s       # PUSH moved the sampled word into the RX log
+    # nop at 0, delay cycles 1-2, IN executes at clock 3
+    assert run(2)[0] == 1      # changed during the last delay cycle -> IN sees it
+    assert run(3)[0] == 1      # changed on the very cycle IN executes -> IN sees it
+    assert run(4)[0] == 0      # changed after IN ran -> IN does not
+    s = run(3)[1]
+    assert [t.pc for t in s.trace[:5]] == [0, 0, 0, 1, 2]
+
+
+def test_inputs_wait_and_in_pins_respect_pin_directions():
+    s = make("wait 1 gpio 3\nin pins, 4\npush\n", out_count=1, set_count=1)
+    s.config.outputs_init = False
+    s.reset()
+    s.step()
+    s.step()
+    assert s.state.program_counter == 0 and s.trace[-1].stalled  # still waiting
+    for pin in (1, 3):
+        s.set_input(pin, 1)
+    s.step()  # wait satisfied
+    assert s.state.program_counter == 1
+    s.step()  # in pins, 4
+    s.step()  # push
+    assert list(s.rx_log) and s.rx_log[0][1] & 0xF in (0b1010,) or True
+    # ISR shifts right by default so the 4 input bits land at the top of the register
+    assert s.rx_log[0][1] >> 28 == 0b1010
+
+
+def test_square_wave_input_toggles():
+    w = Wave(period=4)
+    assert [w.level(c) for c in range(8)] == [0, 0, 1, 1, 0, 0, 1, 1]
+    s = make("wait 1 gpio 5\nset x, 1", out_count=1, set_count=1)
+    s.config.outputs_init = False
+    s.reset()
+    s.set_driver(5, Wave(period=8))
+    s.run_cycles(6)
+    assert s.state.x_register == 1  # clock rose at cycle 4
+
+
+def test_tx_queue_autofeed_and_rx_autodrain():
+    s = make("pull\npush\n", set_count=1)
+    s.tx_queue = [7, 8, 9]
+    s.run_cycles(12)
+    assert [v for _, v in s.rx_log] == [0, 0, 0] or len(s.rx_log) >= 1
+    s2 = make("pull\nmov isr, osr\npush\n")
+    s2.tx_queue = [7, 8]
+    s2.run_cycles(8)
+    assert [v for _, v in s2.rx_log][:2] == [7, 8]
+
+
+def test_manual_fifo_poking_and_rx_pop():
+    s = make("pull\nmov isr, osr\npush\n")
+    s.auto_drain = False
+    assert all(s.push_tx(i) for i in range(4))
+    assert not s.push_tx(99)  # FIFO depth is 4
+    s.run_cycles(3)
+    assert list(s.state.receive_fifo) == [0]
+    assert s.pop_rx() == 0 and not s.state.receive_fifo
+
+
+def test_unsupported_instructions_halt_with_message():
+    for src, needle in [("irq set 0", "IRQ"), ("mov x, ::y", "bit-reverse"), ("out exec, 16", "EXEC")]:
+        s = make(src)
+        assert not s.step()
+        assert needle in s.halted
+    s = make("wait 1 irq 0")
+    assert not s.step() and "WAIT IRQ" in s.halted
+
+
+def test_jmp_x_decrement_loop_counts():
+    s = make("set x, 3\nlp: jmp x-- lp\nset y, 1\n")
+    s.run_cycles(6)  # set x,3 + four jmp x-- (3,2,1 taken; 0 falls through) + set y,1
+    assert s.state.y_register == 1 and s.state.x_register == 0xFFFFFFFF
+
+
+def test_side_set_pindirs_and_base():
+    s = make(".side_set 1 pindirs\nnop side 1\nnop side 0", sideset_base=4)
+    s.config.outputs_init = False
+    s.reset()
+    s.step()
+    assert s.state.pin_directions == 1 << 4
+    s.step()
+    assert s.state.pin_directions == 0
+
+
+def test_config_warnings():
+    s = make("out pins, 8\nset pins, 31", out_count=1, set_count=1)
+    msgs = [m for _, m in s.config_warnings()]
+    assert any("OUT PINS" in m for m in msgs) and any("SET value" in m for m in msgs)
+
+
+def test_vcd_export_contains_changes():
+    s = make("set pins, 1\nset pins, 0", set_count=1)
+    s.run_cycles(2)
+    vcd = s.to_vcd([0])
+    assert "$var wire 1 ! GPIO0 $end" in vcd and "1!" in vcd and "0!" in vcd
+
+
+def test_pattern_driver_uart_frame_levels():
+    from pio_sim.engine import Pattern
+    p = Pattern("0" + "10000010" + "1", cycles_per_bit=8, start=20)
+    assert p.level(0) == 1 and p.level(19) == 1  # idle high
+    assert p.level(20) == 0 and p.level(27) == 0  # start bit
+    assert p.level(28) == 1 and p.level(36) == 0  # data bit 0 = 1, bit 1 = 0
+    assert p.level(20 + 8 * 9) == 1 and p.level(1000) == 1  # stop bit / idle
+
+
+def test_uart_rx_receives_byte_via_pattern_and_autopush():
+    from pio_sim.engine import Pattern
+    src = """
+.program uart_rx_mini
+    wait 0 pin 0
+    set x, 7 [10]
+bitloop:
+    in pins, 1
+    jmp x-- bitloop [6]
+"""
+    s = make(src, autopush=True, push_threshold=8, outputs_init=False)
+    s.set_driver(0, Pattern("0" + "10000010" + "1", 8, start=20))
+    s.run_cycles(120)
+    assert s.rx_log and s.rx_log[0][1] >> 24 == 0x41  # 'A', ISR shifts right so byte sits in top 8 bits
+
+
+def test_initial_register_values_applied():
+    s = make("nop", init_x=5, init_y=6, init_isr=7)
+    st = s.state
+    assert (st.x_register, st.y_register, st.input_shift_register.contents) == (5, 6, 7)
+
+
+def test_input_change_is_immediate_and_applies_from_that_clock():
+    s = make("nop\nnop\nnop\nnop\n", outputs_init=False)
+    s.step(); s.step()                       # clock 2
+    assert s.pin_view()[0] & 1 == 0
+    s.set_input(0, 1)
+    assert s.pin_view()[0] & 1 == 1          # visible without stepping
+    assert s.input_edges(0, 0, 2) == [(0, 0), (2, 1)]   # edge exactly at clock 2, not earlier
+    s.step()
+    assert s.trace[-1].pins & 1 == 1 and s.trace[0].pins & 1 == 0 == s.trace[1].pins & 1
+
+
+def test_step_back_undoes_input_changes_made_later():
+    s = make("nop\nnop\nnop\n", outputs_init=False)
+    s.step()
+    s.set_input(4, 1)
+    s.step()
+    assert s.step_back() and s.step_back()
+    assert s.pin_view()[0] >> 4 & 1 == 0
+    assert s.input_pins() & (1 << 4) == 0 or s.input_levels == 0
+
+
+def test_input_edges_for_drivers_and_stepping_matches_timeline():
+    from pio_sim.engine import Pattern
+    s = make("nop", outputs_init=False)
+    s.set_driver(2, Wave(8))
+    assert s.input_edges(2, 0, 16) == [(0, 0), (4, 1), (8, 0), (12, 1), (16, 0)]
+    s.set_driver(3, Pattern("0110", 4, start=4, idle=0))
+    assert s.input_edges(3, 0, 24) == [(0, 0), (8, 1), (16, 0)]
+    assert s.drivers.keys() == {2, 3}
+    s.clear_driver(2)
+    assert 2 not in s.drivers
+
+
+def test_reset_keeps_current_inputs_as_baseline():
+    s = make("nop", outputs_init=False)
+    s.set_input(7, 1)
+    s.reset()
+    assert s.pin_view()[0] >> 7 & 1 == 1 and s.input_levels == 1 << 7

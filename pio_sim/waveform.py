@@ -1,0 +1,573 @@
+"""Logic-analyser style waveform view of GPIO levels and the program counter."""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+from typing import Callable, List, Optional, Set
+
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QScrollBar,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+    QWidgetAction,
+    QMenu,
+)
+
+from . import theme as T
+from .engine import Session
+
+LABEL_W = 118
+RULER_H = 26
+ROW_H = 34
+MAX_ROW_H = 64
+MAX_SAMPLES = 6000
+
+
+def _nice_step(min_cycles: float) -> float:
+    mag = 1.0
+    while True:
+        for m in (1, 2, 5):
+            if m * mag >= min_cycles:
+                return m * mag
+        mag *= 10
+
+
+class WaveCanvas(QWidget):
+    changed = Signal()  # view window changed by the user
+
+    def __init__(self, get_session: Callable[[], Session], parent=None):
+        super().__init__(parent)
+        self.get_session = get_session
+        self.t0 = 0.0
+        self.ppc = 6.0  # pixels per cycle
+        self.follow = True
+        self.show_pc = True
+        self.manual: Optional[Set[int]] = None  # None = automatic pin selection
+        self.auto_mask = 0
+        self._scanned = 0
+        self._prev_pins: Optional[int] = None
+        self.hover_x: Optional[float] = None
+        self.row_h = ROW_H
+        self._drag_x: Optional[float] = None
+        self._drag_t0 = 0.0
+        self.setMouseTracking(True)
+        self.setMinimumHeight(150)
+        self.setCursor(Qt.CrossCursor)
+
+    # -- pin selection -----------------------------------------------------------
+    def reset_auto(self, initial_mask: int = 0):
+        self.auto_mask = initial_mask
+        self._scanned = 0
+        self._prev_pins = None
+
+    def _scan_new(self):
+        s = self.get_session()
+        tr = s.trace
+        if len(tr) < self._scanned:
+            self._scanned = 0
+            self._prev_pins = None
+        for i in range(self._scanned, len(tr)):
+            pins = tr[i].pins
+            if self._prev_pins is not None:
+                self.auto_mask |= pins ^ self._prev_pins
+            self._prev_pins = pins
+        self._scanned = len(tr)
+
+    def pins(self) -> List[int]:
+        if self.manual is not None:
+            return sorted(self.manual)
+        mask = self.auto_mask | self.get_session().input_pins()
+        return [p for p in range(32) if (mask >> p) & 1]
+
+    # -- geometry ------------------------------------------------------------------
+    def span(self) -> float:
+        return max(1.0, (self.width() - LABEL_W - 8) / self.ppc)
+
+    def x_of(self, t: float) -> float:
+        return LABEL_W + (t - self.t0) * self.ppc
+
+    def t_of(self, x: float) -> float:
+        return self.t0 + (x - LABEL_W) / self.ppc
+
+    def clamp(self):
+        self.t0 = max(0.0, self.t0)
+
+    def apply_follow(self):
+        if self.follow:
+            clock = self.get_session().clock
+            self.t0 = max(0.0, clock - self.span() * 0.9)
+
+    def fit(self):
+        clock = max(8, self.get_session().clock)
+        self.ppc = min(40.0, max(0.05, (self.width() - LABEL_W - 16) / clock))
+        self.t0 = 0.0
+        self.follow = False
+        self.changed.emit()
+        self.update()
+
+    def zoom(self, factor: float, anchor_x: Optional[float] = None):
+        if anchor_x is None:
+            anchor_x = LABEL_W + (self.width() - LABEL_W) / 2
+        t_anchor = self.t_of(anchor_x)
+        self.ppc = min(60.0, max(0.03, self.ppc * factor))
+        self.t0 = t_anchor - (anchor_x - LABEL_W) / self.ppc
+        self.clamp()
+        self.changed.emit()
+        self.update()
+
+    # -- data access --------------------------------------------------------------
+    def _index_at(self, t: float) -> int:
+        """Index of the trace entry covering time t (or -1)."""
+        tr = self.get_session().trace
+        i = bisect_right(tr, t, key=lambda e: e.clock) - 1
+        return i
+
+    # -- painting ------------------------------------------------------------------
+    def paintEvent(self, ev):
+        self._scan_new()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), T.qc(T.BG))
+        s = self.get_session()
+        tr = s.trace
+        rows = (["PC"] if self.show_pc else []) + [f"GPIO{n}" for n in self.pins()]
+        w, h = self.width(), self.height()
+        self.row_h = min(MAX_ROW_H, max(ROW_H, (h - RULER_H - 4) / max(1, len(rows))))
+        t1 = self.t0 + self.span()
+        plot_l = LABEL_W
+
+        # label column
+        p.fillRect(0, 0, LABEL_W, h, T.qc(T.PANEL))
+        p.setPen(T.qc(T.BORDER))
+        p.drawLine(LABEL_W, 0, LABEL_W, h)
+
+        # ruler
+        step = _nice_step(60 / self.ppc)
+        p.setFont(T.mono(8.5))
+        t = (int(self.t0 // step)) * step
+        while t <= t1 + step:
+            x = self.x_of(t)
+            if x >= plot_l:
+                p.setPen(T.qc(T.BORDER))
+                p.drawLine(int(x), RULER_H - 6, int(x), h)
+                p.setPen(T.qc(T.DIM))
+                p.drawText(QPointF(x + 4, 15), f"{int(t)}")
+            t += step
+        p.setPen(T.qc(T.BORDER))
+        p.drawLine(0, RULER_H, w, RULER_H)
+        p.setPen(T.qc(T.FAINT))
+        p.drawText(QRectF(8, 0, LABEL_W - 12, RULER_H), Qt.AlignVCenter | Qt.AlignLeft, "clock cycles")
+
+        if not tr and not self.pins():
+            p.setPen(T.qc(T.DIM))
+            p.setFont(self.font())
+            p.drawText(
+                QRectF(plot_l, RULER_H, w - plot_l, h - RULER_H),
+                Qt.AlignCenter,
+                "Press Run or Step to see signals",
+            )
+            return
+
+        # visible entry range
+        i0 = max(0, self._index_at(self.t0))
+        i1 = min(len(tr), self._index_at(t1) + 2)
+        stride = max(1, (i1 - i0) // MAX_SAMPLES)
+
+        hover_t = self.t_of(self.hover_x) if self.hover_x is not None and self.hover_x >= plot_l else None
+        hover_i = self._index_at(hover_t) if hover_t is not None else len(tr) - 1
+        hover_clock = int(hover_t) if hover_t is not None else s.clock
+
+        p.save()
+        p.setClipRect(QRectF(plot_l, RULER_H, w - plot_l, h - RULER_H))
+        y = RULER_H
+        for row, name in enumerate(rows):
+            top = y + row * self.row_h
+            if row % 2:
+                p.fillRect(QRectF(plot_l, top, w - plot_l, self.row_h), T.qc("#ffffff", 6))
+            if name == "PC":
+                self._draw_pc(p, tr, i0, i1, stride, top)
+            elif self._is_input(s, int(name[4:])):
+                self._draw_input_pin(p, s, int(name[4:]), top)
+            else:
+                self._draw_pin(p, tr, int(name[4:]), i0, i1, stride, top)
+        p.restore()
+
+        # row labels (outside the clip)
+        p.setFont(T.mono(9.5))
+        for row, name in enumerate(rows):
+            top = y + row * self.row_h
+            cur = tr[min(max(hover_i, 0), len(tr) - 1)] if tr else None
+            if name == "PC":
+                val = f"{cur.pc if cur else s.state.program_counter}"
+                col = T.AMBER
+            else:
+                n = int(name[4:])
+                if self._is_input(s, n):
+                    val = str(s.input_at(n, hover_clock))
+                    col = T.BLUE
+                else:
+                    val = str(((cur.pins if cur else s.state.pin_values) >> n) & 1)
+                    col = T.GREEN
+            p.setPen(T.qc(col))
+            p.drawText(QRectF(10, top, LABEL_W - 44, self.row_h), Qt.AlignVCenter | Qt.AlignLeft, name)
+            p.setPen(T.qc(T.TEXT))
+            p.drawText(QRectF(10, top, LABEL_W - 16, self.row_h), Qt.AlignVCenter | Qt.AlignRight, val)
+            p.setPen(T.qc(T.BORDER))
+            p.drawLine(0, int(top + self.row_h), w, int(top + self.row_h))
+
+        # "now" marker and hover cursor
+        p.setClipRect(QRectF(plot_l, 0, w - plot_l, h))
+        xn = self.x_of(s.clock)
+        if plot_l <= xn <= w:
+            p.setPen(QPen(T.qc(T.AMBER), 1.4))
+            p.drawLine(int(xn), RULER_H - 6, int(xn), h)
+        if hover_t is not None:
+            p.setPen(QPen(T.qc(T.TEXT, 120), 1, Qt.DashLine))
+            p.drawLine(int(self.hover_x), RULER_H, int(self.hover_x), h)
+            p.setPen(T.qc(T.TEXT))
+            p.setFont(T.mono(8.5))
+            p.drawText(QPointF(self.hover_x + 5, RULER_H - 10), f"t={int(hover_t)}")
+        if stride > 1:
+            p.setPen(T.qc(T.AMBER))
+            p.setFont(T.mono(8.5))
+            p.drawText(QPointF(plot_l + 8, h - 8), f"zoomed out: showing every {stride}th step (narrow pulses may be hidden)")
+
+    @staticmethod
+    def _is_input(s: Session, pin: int) -> bool:
+        return not (s.state.pin_directions >> pin) & 1
+
+    def _draw_input_pin(self, p: QPainter, s: Session, pin: int, top: float):
+        """External level from the input timeline (exact edges, even inside delays),
+        plus a dashed 'pending' stub past the now-marker showing the level the next
+        instruction will see."""
+        hi_y, lo_y = top + 7, top + self.row_h - 7
+        now = s.clock
+        ta = max(0, int(self.t0))
+        tb = min(now, int(self.t0 + self.span()) + 1)
+        col = T.BLUE
+        if tb >= ta:
+            edges = s.input_edges(pin, ta, tb)
+            yy = hi_y if edges[0][1] else lo_y
+            x0 = self.x_of(edges[0][0])
+            path, fill = QPainterPath(), QPainterPath()
+            path.moveTo(x0, yy)
+            fill.moveTo(x0, lo_y)
+            fill.lineTo(x0, yy)
+            for t, lvl in edges[1:]:
+                x, yn = self.x_of(t), (hi_y if lvl else lo_y)
+                path.lineTo(x, yy)
+                path.lineTo(x, yn)
+                fill.lineTo(x, yy)
+                fill.lineTo(x, yn)
+                yy = yn
+            xe = self.x_of(tb)
+            path.lineTo(xe, yy)
+            fill.lineTo(xe, yy)
+            fill.lineTo(xe, lo_y)
+            fill.closeSubpath()
+            p.fillPath(fill, T.qc(col, 36))
+            p.setPen(QPen(T.qc(col), 1.7, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+        if now >= self.t0:
+            y = hi_y if s.input_at(pin, now) else lo_y
+            xs = self.x_of(now)
+            p.setPen(QPen(T.qc(col, 210), 1.7, Qt.DashLine))
+            p.drawLine(QPointF(xs, y), QPointF(xs + 36, y))
+
+    def _draw_pin(self, p: QPainter, tr, pin: int, i0: int, i1: int, stride: int, top: float):
+        hi_y, lo_y = top + 7, top + self.row_h - 7
+        path = QPainterPath()
+        fill = QPainterPath()
+        started = False
+        last_level = None
+        last_dir = 0
+        x_prev = 0.0
+        for i in range(i0, i1, stride):
+            e = tr[i]
+            level = (e.pins >> pin) & 1
+            last_dir = (e.dirs >> pin) & 1
+            x = self.x_of(e.clock)
+            yy = hi_y if level else lo_y
+            if not started:
+                path.moveTo(x, yy)
+                fill.moveTo(x, lo_y)
+                fill.lineTo(x, yy)
+                started = True
+            elif level != last_level:
+                yp = hi_y if last_level else lo_y
+                path.lineTo(x, yp)
+                path.lineTo(x, yy)
+                fill.lineTo(x, yp)
+                fill.lineTo(x, yy)
+            last_level = level
+            x_prev = self.x_of(e.clock + e.cycles)
+        if not started:
+            return
+        yy = hi_y if last_level else lo_y
+        path.lineTo(x_prev, yy)
+        fill.lineTo(x_prev, yy)
+        fill.lineTo(x_prev, lo_y)
+        fill.closeSubpath()
+        col = T.GREEN if last_dir else T.BLUE
+        p.fillPath(fill, T.qc(col, 36))
+        p.setPen(QPen(T.qc(col), 1.7, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+
+    def _draw_pc(self, p: QPainter, tr, i0: int, i1: int, stride: int, top: float):
+        if stride > 1:
+            return
+        p.setFont(T.mono(8.5))
+        i = i0
+        while i < i1:
+            e = tr[i]
+            j = i
+            if e.delay:  # idle cycles of an instruction's [delay]
+                while j + 1 < i1 and tr[j + 1].delay and tr[j + 1].pc == e.pc:
+                    j += 1
+                x0, x1 = self.x_of(e.clock), self.x_of(tr[j].clock + 1)
+                r = QRectF(x0 + 0.5, top + 6, max(1.0, x1 - x0 - 1), self.row_h - 12)
+                p.setPen(QPen(T.qc(T.DELAY, 190), 1, Qt.DashLine))
+                p.setBrush(T.qc(T.DELAY, 22))
+                p.drawRoundedRect(r, 3, 3)
+                n, pc = tr[j].delay_total, tr[j].pc
+                fm = p.fontMetrics()
+                for label in (f"{pc} delay [{n}]", f"{pc} [{n}]", f"{pc}"):  # longest that fits
+                    if fm.horizontalAdvance(label) + 8 <= r.width():
+                        p.setPen(T.qc(T.DELAY))
+                        p.drawText(r, Qt.AlignCenter, label)
+                        break
+                i = j + 1
+                continue
+            end = e.clock + 1
+            while e.stalled and j + 1 < i1 and tr[j + 1].pc == e.pc and tr[j + 1].stalled and not tr[j + 1].delay:
+                j += 1
+                end = tr[j].clock + 1
+            x0, x1 = self.x_of(e.clock), self.x_of(end)
+            r = QRectF(x0 + 0.5, top + 6, max(1.0, x1 - x0 - 1), self.row_h - 12)
+            stalled = e.stalled
+            col = T.AMBER if stalled else (T.VIOLET if e.pc % 2 else T.ACCENT)
+            p.setPen(QPen(T.qc(col, 200), 1))
+            p.setBrush(T.qc(col, 55 if stalled else 40))
+            p.drawRoundedRect(r, 3, 3)
+            if r.width() > 14:
+                p.setPen(T.qc(T.TEXT))
+                label = f"{e.pc}" + (" stall" if stalled and r.width() > 52 else "")
+                p.drawText(r, Qt.AlignCenter, label)
+            i = j + 1
+
+    # -- interaction ---------------------------------------------------------------
+    def mouseMoveEvent(self, e):
+        self.hover_x = e.position().x()
+        if self._drag_x is not None:
+            dx = e.position().x() - self._drag_x
+            self.t0 = self._drag_t0 - dx / self.ppc
+            self.clamp()
+            self.follow = False
+            self.changed.emit()
+        self.update()
+
+    def leaveEvent(self, e):
+        self.hover_x = None
+        self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag_x = e.position().x()
+            self._drag_t0 = self.t0
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseReleaseEvent(self, e):
+        self._drag_x = None
+        self.setCursor(Qt.CrossCursor)
+
+    def mouseDoubleClickEvent(self, e):
+        self.fit()
+
+    def wheelEvent(self, e):
+        dy = e.angleDelta().y() or e.angleDelta().x()
+        if e.modifiers() & Qt.ControlModifier:
+            self.zoom(1.25 if dy > 0 else 0.8, e.position().x())
+        else:
+            self.t0 -= (dy / 120) * self.span() * 0.15
+            self.clamp()
+            self.follow = False
+            self.changed.emit()
+            self.update()
+        e.accept()
+
+    def resizeEvent(self, e):
+        self.apply_follow()
+        super().resizeEvent(e)
+
+
+class WaveformView(QWidget):
+    """Canvas + toolbar + scrollbar."""
+
+    followChanged = Signal(bool)
+    pinsChanged = Signal()
+
+    def __init__(self, get_session: Callable[[], Session], parent=None):
+        super().__init__(parent)
+        self.canvas = WaveCanvas(get_session)
+        self.get_session = get_session
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(10, 6, 10, 6)
+        bar.setSpacing(4)
+
+        def tb(text, tip, checkable=False):
+            b = QToolButton()
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setCheckable(checkable)
+            return b
+
+        self.btn_follow = tb("Follow", "Keep the newest cycles in view", True)
+        self.btn_follow.setChecked(True)
+        self.btn_fit = tb("Fit", "Zoom to show the whole run (or double-click the plot)")
+        self.btn_in = tb("＋", "Zoom in (Ctrl+wheel)")
+        self.btn_out = tb("－", "Zoom out (Ctrl+wheel)")
+        self.btn_pc = tb("PC row", "Show which instruction is executing", True)
+        self.btn_pc.setChecked(True)
+        self.btn_pins = tb("Pins ▾", "Choose which GPIOs are plotted")
+        self.btn_pins.setPopupMode(QToolButton.InstantPopup)
+        self._build_pin_menu()
+        for b in (self.btn_follow, self.btn_fit, self.btn_in, self.btn_out, self.btn_pc, self.btn_pins):
+            bar.addWidget(b)
+        bar.addStretch(1)
+        hint = QLabel("drag: pan  ·  wheel: scroll  ·  Ctrl+wheel: zoom")
+        hint.setStyleSheet(f"color: {T.FAINT};")
+        bar.addWidget(hint)
+        lay.addLayout(bar)
+        lay.addWidget(self.canvas, 1)
+        self.scroll = QScrollBar(Qt.Horizontal)
+        lay.addWidget(self.scroll)
+
+        self.btn_follow.toggled.connect(self._follow_toggled)
+        self.btn_fit.clicked.connect(self.canvas.fit)
+        self.btn_in.clicked.connect(lambda: self.canvas.zoom(1.5))
+        self.btn_out.clicked.connect(lambda: self.canvas.zoom(1 / 1.5))
+        self.btn_pc.toggled.connect(self._pc_toggled)
+        self.canvas.changed.connect(self._canvas_changed)
+        self.scroll.valueChanged.connect(self._scrolled)
+        self._syncing = False
+
+    # pin menu ---------------------------------------------------------------------
+    def _build_pin_menu(self):
+        self.pin_menu = QMenu(self)
+        wa = QWidgetAction(self.pin_menu)
+        host = QWidget()
+        g = QGridLayout(host)
+        g.setContentsMargins(8, 8, 8, 8)
+        g.setSpacing(3)
+        self.auto_btn = QToolButton()
+        self.auto_btn.setText("Auto (pins that change)")
+        self.auto_btn.setCheckable(True)
+        self.auto_btn.setChecked(True)
+        self.auto_btn.toggled.connect(self._auto_toggled)
+        g.addWidget(self.auto_btn, 0, 0, 1, 8)
+        self.pin_btns = []
+        for n in range(32):
+            b = QToolButton()
+            b.setText(str(n))
+            b.setCheckable(True)
+            b.setFixedWidth(34)
+            b.toggled.connect(lambda on, n=n: self._pin_toggled(n, on))
+            g.addWidget(b, 1 + n // 8, n % 8)
+            self.pin_btns.append(b)
+        wa.setDefaultWidget(host)
+        self.pin_menu.addAction(wa)
+        self.btn_pins.setMenu(self.pin_menu)
+        self.pin_menu.aboutToShow.connect(self._sync_pin_buttons)
+
+    def _sync_pin_buttons(self):
+        self.auto_btn.blockSignals(True)
+        self.auto_btn.setChecked(self.canvas.manual is None)
+        self.auto_btn.blockSignals(False)
+        shown = set(self.canvas.pins())
+        for n, b in enumerate(self.pin_btns):
+            b.blockSignals(True)
+            b.setChecked(n in shown)
+            b.blockSignals(False)
+
+    def _auto_toggled(self, on: bool):
+        self.canvas.manual = None if on else set(self.canvas.pins())
+        self._sync_pin_buttons()
+        self.canvas.update()
+        self.pinsChanged.emit()
+
+    def _pin_toggled(self, n: int, on: bool):
+        if self.canvas.manual is None:
+            self.canvas.manual = set(self.canvas.pins())
+        (self.canvas.manual.add if on else self.canvas.manual.discard)(n)
+        self.auto_btn.blockSignals(True)
+        self.auto_btn.setChecked(False)
+        self.auto_btn.blockSignals(False)
+        self.canvas.update()
+        self.pinsChanged.emit()
+
+    def toggle_pin(self, n: int):
+        self._pin_toggled(n, n not in set(self.canvas.pins()))
+
+    # slots ---------------------------------------------------------------------------
+    def _follow_toggled(self, on: bool):
+        self.canvas.follow = on
+        if on:
+            self.canvas.apply_follow()
+        self.canvas.update()
+        self._sync_scroll()
+
+    def _pc_toggled(self, on: bool):
+        self.canvas.show_pc = on
+        self.canvas.update()
+
+    def _canvas_changed(self):
+        self.btn_follow.blockSignals(True)
+        self.btn_follow.setChecked(self.canvas.follow)
+        self.btn_follow.blockSignals(False)
+        self._sync_scroll()
+
+    def _scrolled(self, v: int):
+        if self._syncing:
+            return
+        self.canvas.t0 = float(v)
+        self.canvas.follow = False
+        self.btn_follow.blockSignals(True)
+        self.btn_follow.setChecked(False)
+        self.btn_follow.blockSignals(False)
+        self.canvas.update()
+
+    def _sync_scroll(self):
+        self._syncing = True
+        clock = self.get_session().clock
+        mx = int(max(0, clock - self.canvas.span() * 0.5))
+        self.scroll.setRange(0, mx)
+        self.scroll.setPageStep(int(self.canvas.span()))
+        self.scroll.setValue(int(min(self.canvas.t0, mx)))
+        self._syncing = False
+
+    # API ---------------------------------------------------------------------------
+    def refresh(self):
+        self.canvas.apply_follow()
+        self._sync_scroll()
+        self.canvas.update()
+
+    def reset(self, initial_mask: int = 0):
+        self.canvas.reset_auto(initial_mask)
+        self.canvas.t0 = 0.0
+        self.refresh()
+
+    def shown_pins(self) -> Set[int]:
+        self.canvas._scan_new()
+        return set(self.canvas.pins())

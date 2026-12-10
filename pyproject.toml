@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pio-sim"
+version = "0.1.0"
+description = "Desktop PIO (RP2040/RP2350) simulator front end for rp2040-pio-emulator"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PySide6>=6.6", "rp2040-pio-emulator>=0.88"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.gui-scripts]
+pio-sim = "pio_sim.main_window:main"
+
+[tool.setuptools]
+packages = ["pio_sim"]
