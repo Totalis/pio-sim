@@ -453,6 +453,9 @@ class Session:
             state = replace(state, pin_values=values)
         return state, tx_pos
 
+    def _osr_empty(self, state: pioemu.State) -> bool:
+        return state.output_shift_register.counter >= self.config.pull_threshold
+
     def _halt(self, reason: str) -> bool:
         self.halted = reason
         return False
@@ -476,6 +479,9 @@ class Session:
 
         state, tx_pos = self._prepare(top)
         c = self.config
+        # WAIT, IN and PUSH/PULL stall by leaving the PC alone, but one that wraps to itself would do
+        # so on completing, too. So they run with no wrap in reach, and the wrap is applied below.
+        waits = (ins.opcode >> 13) & 7 in (1, 2, 4)
         gen = pioemu.emulate(
             self._exec_opcodes,
             stop_when=_never,
@@ -492,7 +498,7 @@ class Session:
             set_count=c.set_count,
             jmp_pin=c.jmp_pin,
             wrap_target=prog.wrap_target,
-            wrap_top=prog.wrap_top,
+            wrap_top=len(prog) if waits else prog.wrap_top,
         )
         try:
             before, after = next(gen)
@@ -501,7 +507,14 @@ class Session:
         except IndexError:
             return self._halt("PC ran past the end of the program")
 
-        latch = self._latch_after(top.latch, ins.opcode, before, after)
+        if waits:
+            stalled = after.program_counter == pc
+            if not stalled and pc == prog.wrap_top:
+                after = replace(after, program_counter=prog.wrap_target)
+        else:  # only an OUT waiting for autopull can still stall
+            stalled = kind_of(ins.opcode) == "out" and c.autopull and self._osr_empty(before)
+
+        latch = top.latch if stalled else self._latch_after(top.latch, ins.opcode, after)
         after, latch = self._apply_side_set(after, latch, ins.opcode)
         inputs = self.effective_inputs(before.clock)
         # The library folds the delay into one step; split it back out so each delay cycle
@@ -524,7 +537,7 @@ class Session:
                 dirs=after.pin_directions,
                 x=after.x_register,
                 y=after.y_register,
-                stalled=self._stalls(ins.opcode, before, after),
+                stalled=stalled,
                 delay=0,
                 delay_total=delay,
             )
@@ -536,6 +549,10 @@ class Session:
     def _step_delay(self, top: Snapshot) -> bool:
         """One idle cycle of the previous instruction's [delay]."""
         st, tx_pos = self._prepare(top)  # inputs as they are during this cycle
+        if self.config.autopull and self._osr_empty(st) and st.transmit_fifo:  # refills on any cycle
+            fifo = deque(st.transmit_fifo)
+            osr = pioemu.ShiftRegister(fifo.popleft(), 0)
+            st = replace(st, transmit_fifo=fifo, output_shift_register=osr)
         k = top.delay_total - top.delay_left + 1
         self.trace.append(
             TraceEntry(
@@ -583,7 +600,7 @@ class Session:
             del self.trace[:drop]
             self.trimmed += drop
 
-    def _latch_after(self, latch: int, opcode: int, before: pioemu.State, after: pioemu.State) -> int:
+    def _latch_after(self, latch: int, opcode: int, after: pioemu.State) -> int:
         """The output latch once this instruction has written its pins (side-set not included).
 
         ``pioemu`` has a single pin_values word, so its result mixes written and sampled bits;
@@ -594,8 +611,6 @@ class Session:
         if major == 5:  # the library writes MOV PINS to GPIO0..31; hardware uses the OUT mapping
             return update_bits_32(latch, after.pin_values, c.out_base, c.out_count)
         if major == 3:
-            if self._stalls(opcode, before, after):
-                return latch  # nothing was written
             mask = pin_mask(c.out_base, c.out_count)
         else:
             mask = pin_mask(c.set_base, c.set_count)
@@ -615,28 +630,6 @@ class Session:
         if ss.pindirs:
             return replace(state, pin_directions=update_bits_32(state.pin_directions, fld, base, ss.count)), latch
         return state, update_bits_32(latch, fld, base, ss.count)
-
-    def _stalls(self, opcode: int, before: pioemu.State, after: pioemu.State) -> bool:
-        """Did this instruction stall when run from ``before``? These are ``pioemu``'s own stall
-        conditions. An unchanged PC would not do as a test: an instruction that wraps or jumps
-        to itself leaves the PC alone when it completes, too."""
-        major, low, c = (opcode >> 13) & 7, opcode & 0xFF, self.config
-        isr, osr = before.input_shift_register, before.output_shift_register
-        rx_full = len(before.receive_fifo) >= FIFO_DEPTH
-        if major == 1:  # WAIT
-            return (before.pin_values >> (low & 0x1F)) & 1 != low >> 7
-        if major == 2:  # IN
-            # An IN that completes always builds a new ISR. Which IN stalls on a full FIFO (the
-            # one that fills the ISR, or the one after) depends on the version of ``pioemu``.
-            return c.autopush and after.input_shift_register is isr
-        if major == 3:  # OUT
-            return c.autopull and osr.counter >= c.pull_threshold
-        if major == 4:
-            is_pull, conditional, block = low & 0x80, low & 0x40, low & 0x20
-            if not block or conditional and (osr if is_pull else isr).counter < 32:
-                return False
-            return not before.transmit_fifo if is_pull else rx_full
-        return False
 
     def step_back(self) -> bool:
         if len(self.history) <= 1:

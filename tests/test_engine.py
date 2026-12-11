@@ -412,6 +412,34 @@ def test_jumping_to_itself_is_not_a_stall():
     assert s.state.program_counter == 0 and stalls(s) == [False]
 
 
+def test_pull_ifempty_and_push_iffull_stall_in_one_instruction_programs():
+    s = make("pull ifempty")
+    s.run_cycles(2)
+    s.push_tx(7)
+    s.run_cycles(2)
+    assert stalls(s) == [True, True, False, False]  # waits for data, takes it, then has enough
+    s = make("push iffull", init_isr=5)
+    s.run_cycles(3)
+    assert stalls(s) == [False] * 3
+
+
+def test_instructions_that_can_stall_still_wrap():
+    for src in ("push noblock", "pull noblock", "in x, 1", "wait 0 gpio 3"):
+        s = make(f"nop\n.wrap_target\nnop\n{src}\n.wrap\nnop", outputs_init=False)
+        s.run_cycles(6)
+        assert [t.pc for t in s.trace] == [0, 1, 2, 1, 2, 1], src
+
+
+def test_autopull_refills_the_osr_during_a_delay():
+    s = make("out x, 8 [3]", autopull=True, pull_threshold=8, init_osr=0x11)
+    s.run_cycles(2)  # the OUT empties the OSR, with nothing to refill it, and the delay starts
+    s.push_tx(0x22)
+    s.run_cycles(1)
+    assert not s.state.transmit_fifo and s.state.output_shift_register.contents == 0x22
+    s.run_cycles(2)
+    assert stalls(s) == [False] * 5 and s.state.x_register == 0x22
+
+
 def test_stall_conditions_agree_with_the_emulator():
     """Away from self-loops the emulator's PC stands still exactly when an instruction stalls."""
     sources = ["pull", "pull noblock", "pull ifempty", "push", "push noblock", "push iffull", "out x, 8",
