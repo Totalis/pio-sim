@@ -432,10 +432,12 @@ class ConfigPanel(QWidget):
             return h
 
         pins = Card("Pin mapping")
+        self.in_base = spin(0, 31)
         self.out_base, self.out_count = spin(0, 31), spin(0, 32)
         self.set_base, self.set_count = spin(0, 31), spin(0, 5)
         self.side_base = spin(0, 31)
         self.jmp_pin = spin(0, 31)
+        pins.body.addLayout(row("IN pins", dim_label("base"), self.in_base))
         pins.body.addLayout(row("OUT pins", dim_label("base"), self.out_base, dim_label("count"), self.out_count))
         pins.body.addLayout(row("SET pins", dim_label("base"), self.set_base, dim_label("count"), self.set_count))
         pins.body.addLayout(row("Side-set", dim_label("base"), self.side_base))
@@ -444,7 +446,7 @@ class ConfigPanel(QWidget):
         self.outputs_init.setToolTip("Like the host calling pio_sm_set_consecutive_pindirs() before the program runs")
         self.outputs_init.toggled.connect(self._emit)
         pins.body.addWidget(self.outputs_init)
-        note = dim_label("IN/WAIT/MOV pin numbers are absolute GPIOs (the emulator has no IN base).")
+        note = dim_label("IN, MOV from PINS and WAIT PIN count from the IN base. WAIT GPIO and JMP PIN use absolute GPIO numbers.")
         note.setWordWrap(True)
         note.setStyleSheet(f"color: {T.FAINT}; font-size: 11px;")
         pins.body.addWidget(note)
@@ -494,6 +496,7 @@ class ConfigPanel(QWidget):
 
     def load(self, c: SMConfig):
         self._lock = True
+        self.in_base.setValue(c.in_base)
         self.out_base.setValue(c.out_base)
         self.out_count.setValue(c.out_count)
         self.set_base.setValue(c.set_base)
@@ -515,6 +518,7 @@ class ConfigPanel(QWidget):
 
     def to_config(self, base: SMConfig) -> SMConfig:
         c = SMConfig.from_dict(base.to_dict())
+        c.in_base = self.in_base.value()
         c.out_base, c.out_count = self.out_base.value(), self.out_count.value()
         c.set_base, c.set_count = self.set_base.value(), self.set_count.value()
         c.sideset_base, c.jmp_pin = self.side_base.value(), self.jmp_pin.value()

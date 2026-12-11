@@ -180,6 +180,22 @@ def test_input_toggle_updates_pin_grid_hint_and_waveform_without_stepping(win, a
     assert "0b0110" in win.hint_lbl.text()
 
 
+def test_in_base_setting_moves_the_pins_in_the_hint(win):
+    win._load_source("in pins, 3\n")
+    win.config.outputs_init.setChecked(False)
+    win.config.in_base.setValue(30)
+    win._toggle_input(30); win._toggle_input(0)
+    assert win.session.config.in_base == 30
+    assert "GPIO0…GPIO30" in win.hint_lbl.text() and "0b101" in win.hint_lbl.text()
+    win._load_source("; @sim in_base=30\nwait 1 pin, 2\n")
+    assert win.config.in_base.value() == 30
+    assert "GPIO0 =" in win.hint_lbl.text()
+    win._load_source("; @sim in_base=30\nwait 1 gpio, 2\n")
+    assert "GPIO2 =" in win.hint_lbl.text()  # absolute
+    win._load_source("; @sim in_base=30\nmov x, pins\n")
+    assert "GPIO29…GPIO30" in win.hint_lbl.text()
+
+
 def test_delay_state_chip_and_marker(win):
     win._load_source("set pins, 1 [3]\nnop\n")
     win._step_once()

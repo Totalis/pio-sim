@@ -19,6 +19,7 @@ Things handled here rather than by the library:
 
 from __future__ import annotations
 
+import inspect
 from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -33,11 +34,18 @@ MAX_HISTORY = 200_000
 FIFO_DEPTH = 4
 MASK32 = 0xFFFFFFFF
 
+# Released versions of pioemu have no in_base setting and execute MOV :: as a plain MOV.
+HAS_IN_BASE = "in_base" in inspect.signature(pioemu.emulate).parameters
+HAS_BIT_REVERSE = next(
+    pioemu.emulate([0xA032], stop_when=lambda *_: False, initial_state=pioemu.State(y_register=1))  # mov x, ::y
+)[1].x_register == 0x80000000
+
 
 @dataclass
 class SMConfig:
     """State-machine settings that normally come from the C/MicroPython host code."""
 
+    in_base: int = 0
     out_base: int = 0
     out_count: int = 1
     set_base: int = 0
@@ -188,8 +196,8 @@ def unsupported_reason(opcode: int) -> Optional[str]:
         return "OUT EXEC is not supported by the emulator"
     if major == 5:
         dest, op, src = (low >> 5) & 7, (low >> 3) & 3, low & 7
-        if op == 2:
-            return "MOV with bit-reverse (::) is not supported by the emulator"
+        if op == 2 and not HAS_BIT_REVERSE:
+            return "MOV with bit-reverse (::) is not supported by this version of pioemu"
         if op == 3:
             return "Reserved MOV operation"
         if dest in (3, 4):
@@ -205,6 +213,11 @@ def pin_mask(base: int, count: int) -> int:
     if count <= 0:
         return 0
     return (((1 << count) - 1) << base) & MASK32
+
+
+def rotate_right(value: int, count: int) -> int:
+    """The 32 pins as IN, MOV and WAIT PIN see them with an IN base of ``count``."""
+    return ((value >> count) | (value << (32 - count))) & MASK32
 
 
 def merge_pins(latch: int, dirs: int, inputs: int) -> int:
@@ -477,8 +490,11 @@ class Session:
         if reason:
             return self._halt(f"{reason} (instruction {pc}: {ins.text})")
 
-        state, tx_pos = self._prepare(top)
         c = self.config
+        if c.in_base and not HAS_IN_BASE:
+            return self._halt("IN base is not supported by this version of pioemu")
+
+        state, tx_pos = self._prepare(top)
         # WAIT, IN and PUSH/PULL stall by leaving the PC alone, but one that wraps to itself would do
         # so on completing, too. So they run with no wrap in reach, and the wrap is applied below.
         waits = (ins.opcode >> 13) & 7 in (1, 2, 4)
@@ -497,6 +513,7 @@ class Session:
             set_base=c.set_base,
             set_count=c.set_count,
             jmp_pin=c.jmp_pin,
+            **({"in_base": c.in_base} if HAS_IN_BASE else {}),
             wrap_target=prog.wrap_target,
             wrap_top=len(prog) if waits else prog.wrap_top,
         )

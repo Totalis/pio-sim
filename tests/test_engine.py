@@ -1,3 +1,6 @@
+import pytest
+
+from pio_sim import engine
 from pio_sim.engine import SMConfig, Session, Wave
 from pio_sim.pioasm import assemble
 from tests.test_pioasm import BLINK, UART_TX, WS2812
@@ -180,12 +183,59 @@ def test_manual_fifo_poking_and_rx_pop():
 
 
 def test_unsupported_instructions_halt_with_message():
-    for src, needle in [("irq set 0", "IRQ"), ("mov x, ::y", "bit-reverse"), ("out exec, 16", "EXEC")]:
+    for src, needle in [("irq set 0", "IRQ"), ("out exec, 16", "EXEC")]:
         s = make(src)
         assert not s.step()
         assert needle in s.halted
     s = make("wait 1 irq 0")
     assert not s.step() and "WAIT IRQ" in s.halted
+
+
+needs_in_base = pytest.mark.skipif(not engine.HAS_IN_BASE, reason="this pioemu has no in_base")
+needs_bit_reverse = pytest.mark.skipif(not engine.HAS_BIT_REVERSE, reason="this pioemu has no MOV ::")
+
+
+@needs_bit_reverse
+def test_mov_bit_reverse():
+    s = make("mov x, ::y", init_y=0xDEADBEEF)
+    assert s.step() and s.state.x_register == 0xF77DB57B
+
+
+@needs_bit_reverse
+def test_mov_bit_reverse_to_pins_uses_the_out_mapping():
+    s = make("mov pins, ::y", init_y=0xC0000000, out_base=8, out_count=3)  # reversed: 0b011
+    s.step()
+    assert s.state.pin_values == 0x300
+
+
+@needs_in_base
+def test_in_base_maps_in_mov_and_wait_pin():
+    s = make("in pins, 3\nmov x, pins\nwait 1 pin, 2\nnop", in_base=30, outputs_init=False)
+    s.load_inputs((1 << 30) | (1 << 0), {})  # pins 30, 31, 0 read as 1, 0, 1
+    s.step()
+    assert s.state.input_shift_register.contents == 0b101 << 29
+    s.step()
+    assert s.state.x_register == 0b101
+    s.step()
+    assert s.state.program_counter == 3 and not s.trace[-1].stalled
+
+
+@needs_in_base
+def test_wait_gpio_and_jmp_pin_ignore_in_base():
+    s = make("wait 1 gpio, 2\njmp pin, there\nnop\nthere: nop", in_base=5, jmp_pin=2)
+    s.load_inputs(1 << 2, {})
+    s.run_cycles(2)
+    assert s.state.program_counter == 3
+
+
+def test_older_pioemu_halts_instead_of_misbehaving(monkeypatch):
+    monkeypatch.setattr(engine, "HAS_IN_BASE", False)
+    monkeypatch.setattr(engine, "HAS_BIT_REVERSE", False)
+    s = make("mov x, ::y")
+    assert not s.step() and "bit-reverse" in s.halted
+    s = make("in pins, 1", in_base=3)
+    assert not s.step() and "IN base" in s.halted
+    assert make("in pins, 1").step()  # the default needs no support
 
 
 def test_jmp_x_decrement_loop_counts():
@@ -348,7 +398,7 @@ def test_mov_pins_uses_the_out_mapping():
 
 def test_sim_values_out_of_range_are_reported_and_ignored():
     from pio_sim import simfile
-    bad = {"set_count": "6", "pull_threshold": "0", "push_threshold": "64", "out_base": "-1",
+    bad = {"in_base": "32", "set_count": "6", "pull_threshold": "0", "push_threshold": "64", "out_base": "-1",
            "jmp_pin": "32", "start_pc": "99", "to_dict": "1", "drive40": "clock:8"}
     setup, problems = simfile.parse(bad)
     assert setup == simfile.SimSetup() and len(problems) == len(bad)

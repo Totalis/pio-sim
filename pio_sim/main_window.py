@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 from . import simfile, theme as T
 from .dialogs import ClockDialog, PatternDialog
 from .editor import CodeEditor
-from .engine import FIFO_DEPTH, Pattern, Session, SMConfig, Wave
+from .engine import FIFO_DEPTH, Pattern, Session, SMConfig, Wave, rotate_right
 from .examples import DEFAULT_EXAMPLE, EXAMPLES
 from .pioasm import Program, assemble
 from .tables import ListingTable, TraceView
@@ -68,9 +68,11 @@ executes in, and holds through its delay cycles. A stalled instruction (WAIT, bl
 autopull/autopush) shows as one stall cycle per row.</p>
 <p><b>One state machine</b> is simulated (not a whole PIO block). The emulator's limits apply:</p>
 <ul>
-<li>IRQ, WAIT IRQ, MOV bit-reverse, MOV to PINDIRS/EXEC, MOV STATUS and OUT EXEC are not supported;
+<li>IRQ, WAIT IRQ, MOV to PINDIRS/EXEC, MOV STATUS and OUT EXEC are not supported;
 the simulation halts and tells you where.</li>
-<li>IN, WAIT, JMP PIN and MOV from PINS use absolute GPIO numbers (no IN base, no pin-set wrapping past GPIO31).</li>
+<li>OUT, SET and side-set pins do not wrap past GPIO31.</li>
+<li>IN base and MOV bit-reverse need a version of <code>pioemu</code> that supports them; with the released
+0.88.0 the simulation halts and says so.</li>
 <li><code>.wrap</code> after instruction 0 in a multi-instruction program is treated as end-of-program.</li>
 <li>Input pins are sampled once per instruction, so a clock that changes inside a long delay is
 seen at the next instruction boundary.</li>
@@ -889,6 +891,7 @@ class MainWindow(QMainWindow):
         values, _ = s.pin_view()
         op = ins.opcode
         major, low = (op >> 13) & 7, op & 0xFF
+        base = s.config.in_base
         dim, hi = T.DIM, T.ACCENT
 
         def b(v, n):
@@ -896,12 +899,14 @@ class MainWindow(QMainWindow):
 
         if major == 2 and (low >> 5) & 7 == 0:  # IN PINS
             n = (low & 0x1F) or 32
-            v = values & ((1 << n) - 1)
-            span = "GPIO0" if n == 1 else f"GPIO{n - 1}…GPIO0"
+            v = rotate_right(values, base) & ((1 << n) - 1)
+            span = f"GPIO{base}" if n == 1 else f"GPIO{(base + n - 1) % 32}…GPIO{base}"
             return (f"<span style='color:{dim}'>IN PINS would sample {span} =</span> "
                     f"<b style='color:{hi}'>{b(v, n)}</b> <span style='color:{dim}'>(0x{v:X})</span>")
         if major == 1 and ((low >> 5) & 3) < 2:  # WAIT GPIO / PIN
             idx, pol = low & 0x1F, (low >> 7) & 1
+            if (low >> 5) & 3 == 1:  # PIN counts from the IN base; GPIO does not
+                idx = (idx + base) % 32
             lvl = (values >> idx) & 1
             ok = lvl == pol
             verdict = f"<b style='color:{T.GREEN}'>satisfied, proceeds</b>" if ok else f"<b style='color:{T.AMBER}'>not met, stalls</b>"
@@ -912,7 +917,8 @@ class MainWindow(QMainWindow):
             verdict = f"<b style='color:{hi}'>jump taken</b>" if lvl else "<b>not taken</b>"
             return f"<span style='color:{dim}'>JMP PIN: GPIO{pin} = {lvl} →</span> {verdict}"
         if major == 5 and (low & 7) == 0:  # MOV x, PINS
-            return f"<span style='color:{dim}'>MOV reads GPIO31…0 =</span> <b style='color:{hi}'>0x{values:08X}</b>"
+            return (f"<span style='color:{dim}'>MOV reads GPIO{(base + 31) % 32}…GPIO{base} =</span> "
+                    f"<b style='color:{hi}'>0x{rotate_right(values, base):08X}</b>")
         return None
 
     def _refresh_pins(self):

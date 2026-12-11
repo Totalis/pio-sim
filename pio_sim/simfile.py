@@ -79,6 +79,7 @@ def format_driver(d) -> str:
 
 # Allowed values of the integer SMConfig settings (init_* registers take any 32-bit value).
 _RANGES = {
+    "in_base": (0, 31),
     "out_base": (0, 31),
     "out_count": (0, 32),
     "set_base": (0, 31),
