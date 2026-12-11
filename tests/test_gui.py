@@ -48,6 +48,15 @@ def spin_events(app, ms=150):
         app.processEvents()
 
 
+def wait_until(app, condition, seconds=20):
+    """Let the window work until ``condition()`` holds, however slow the machine is."""
+    import time
+    end = time.time() + seconds
+    while not condition():
+        assert time.time() < end, "timed out"
+        app.processEvents()
+
+
 def test_every_example_loads_and_steps(win):
     for name in EXAMPLES:
         win._load_example(name)
@@ -61,7 +70,7 @@ def test_run_pause_and_speed(win, app):
     win.speed.setCurrentIndex(win.speed.count() - 1)  # Max
     win._toggle_run()
     assert win._running
-    spin_events(app, 250)
+    wait_until(app, lambda: win.session.clock > 100)
     win._toggle_run()
     assert not win._running and win.session.clock > 100
     assert win.trace.model_.rowCount() == len(win.session.trace)
@@ -74,11 +83,11 @@ def test_breakpoint_stops_run_and_continue_passes_it(win, app):
     win._breakpoints_changed()
     win.speed.setCurrentIndex(win.speed.count() - 1)
     win._toggle_run()
-    spin_events(app, 200)
-    assert not win._running and win.session.state.program_counter == 3
+    wait_until(app, lambda: not win._running)
+    assert win.session.state.program_counter == 3
     c = win.session.clock
     win._toggle_run()  # continue: must execute the bp instruction, then stop again next lap
-    spin_events(app, 200)
+    wait_until(app, lambda: not win._running)
     assert win.session.clock > c and win.session.state.program_counter == 3
 
 
@@ -187,7 +196,8 @@ def test_breakpoint_not_hit_during_previous_instructions_delay(win, app):
     win.editor.breakpoint_lines.add(win.session.program.instructions[1].line)
     win._breakpoints_changed()
     win.speed.setCurrentIndex(win.speed.count() - 1)
-    win._toggle_run(); spin_events(app, 150)
+    win._toggle_run()
+    wait_until(app, lambda: not win._running)
     assert win.session.state.program_counter == 1 and win.session.delay_left == 0   # stopped after the delay finished
     assert win.session.clock == 5
 
@@ -332,12 +342,14 @@ def test_breakpoint_on_a_stalled_instruction_stops_once(win, app):
     win._load_source("nop\npull block\nset x, 5\nhere: jmp here\n")
     set_bp(win, 2)
     win.speed.setCurrentIndex(win.speed.count() - 1)
-    win._toggle_run(); spin_events(app, 100)
-    assert not win._running and win.session.clock == 1  # stopped on reaching it
-    win._toggle_run(); spin_events(app, 100)
-    assert win._running and win.session.clock > 5  # continuing waits out the stall
-    win.session.push_tx(1); spin_events(app, 100)
-    assert win.session.state.x_register == 5
+    win._toggle_run()
+    wait_until(app, lambda: not win._running)
+    assert win.session.clock == 1  # stopped on reaching it
+    win._toggle_run()
+    wait_until(app, lambda: not win._running or win.session.clock > 5)
+    assert win._running  # continuing waits out the stall
+    win.session.push_tx(1)
+    wait_until(app, lambda: win.session.state.x_register == 5)
     win._stop()
 
 
@@ -346,8 +358,9 @@ def test_breakpoint_stops_again_when_a_stalling_instruction_is_reached_again(win
     set_bp(win, 1)
     win.session.push_tx(1)
     win.speed.setCurrentIndex(win.speed.count() - 1)
-    win._toggle_run(); spin_events(app, 100)
-    assert not win._running and win.session.clock == 2 and win.session.state.program_counter == 0
+    win._toggle_run()
+    wait_until(app, lambda: not win._running)
+    assert win.session.clock == 2 and win.session.state.program_counter == 0
 
 
 def test_breakpoint_follows_its_line_as_the_source_is_edited(win):
@@ -428,10 +441,12 @@ def test_breakpoint_in_a_one_instruction_program_stops_once_per_stall(win, app):
     win._load_source("pull block\n")
     set_bp(win, 1)
     win.speed.setCurrentIndex(win.speed.count() - 1)
-    win._toggle_run(); spin_events(app, 100)
-    assert win._running and win.session.clock > 5  # waiting out the stall
-    win.session.push_tx(1); spin_events(app, 100)
-    assert not win._running and not win.session.trace[-1].stalled  # wrapped round to it again
+    win._toggle_run()
+    wait_until(app, lambda: not win._running or win.session.clock > 5)
+    assert win._running  # waiting out the stall
+    win.session.push_tx(1)
+    wait_until(app, lambda: not win._running)
+    assert not win.session.trace[-1].stalled  # wrapped round to it again
     assert "STALLED" not in win.status_chip.text()
 
 
