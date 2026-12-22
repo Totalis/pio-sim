@@ -183,7 +183,7 @@ def test_manual_fifo_poking_and_rx_pop():
 
 
 def test_unsupported_instructions_halt_with_message():
-    for src, needle in [("irq set 0", "IRQ"), ("out exec, 16", "EXEC")]:
+    for src, needle in [("irq set 0", "IRQ"), ("mov pindirs, x", "PINDIRS")]:
         s = make(src)
         assert not s.step()
         assert needle in s.halted
@@ -192,6 +192,7 @@ def test_unsupported_instructions_halt_with_message():
 
 
 needs_in_base = pytest.mark.skipif(not engine.HAS_IN_BASE, reason="this pioemu has no in_base")
+needs_exec = pytest.mark.skipif(not engine.HAS_EXEC, reason="this pioemu has no EXEC")
 needs_bit_reverse = pytest.mark.skipif(not engine.HAS_BIT_REVERSE, reason="this pioemu has no MOV ::")
 
 
@@ -231,6 +232,10 @@ def test_wait_gpio_and_jmp_pin_ignore_in_base():
 def test_older_pioemu_halts_instead_of_misbehaving(monkeypatch):
     monkeypatch.setattr(engine, "HAS_IN_BASE", False)
     monkeypatch.setattr(engine, "HAS_BIT_REVERSE", False)
+    monkeypatch.setattr(engine, "HAS_EXEC", False)
+    for src in ("out exec, 16", "mov exec, x"):
+        s = make(src)
+        assert not s.step() and "EXEC" in s.halted
     s = make("mov x, ::y")
     assert not s.step() and "bit-reverse" in s.halted
     s = make("in pins, 1", in_base=3)
@@ -421,6 +426,73 @@ def test_out_stalled_on_autopull_leaves_the_pins_alone():
     s = make("out pindirs, 4", out_base=30, out_count=4, autopull=True, outputs_init=False)
     s.step()
     assert s.trace[-1].stalled and s.state.pin_directions == 0
+
+
+# -- OUT EXEC and MOV EXEC ------------------------------------------------------------------ #
+
+
+@needs_exec
+@pytest.mark.parametrize("src, cfg", [
+    ("out exec, 16", dict(init_osr=0xE225)),  # set x, 5 [2]
+    ("mov exec, y", dict(init_y=0xE225)),
+])
+def test_exec_runs_the_supplied_instruction_without_moving_the_pc(src, cfg):
+    s = make(f"nop\n{src}\nnop", **cfg)
+    s.step()
+    s.step()
+    assert s.state.program_counter == 2 and s.exec_opcode == 0xE225 and s.state.x_register == 0
+    assert s.current_instruction().text == "set x, 5 [2]" and s.current_instruction().addr == 1
+    s.step()
+    assert s.state.program_counter == 2 and s.exec_opcode is None and s.state.x_register == 5
+    assert s.active_instruction().text == "set x, 5 [2]" and s.delay_left == 2
+    s.run_cycles(3)
+    assert [s.entry_text(t) for t in s.trace] == [
+        "nop", src, "exec: set x, 5 [2]", "exec: set x, 5 [2]", "exec: set x, 5 [2]", "nop"]
+    assert [(t.pc, t.delay) for t in s.trace] == [(0, 0), (1, 0), (1, 0), (1, 1), (1, 2), (2, 0)]
+
+
+@needs_exec
+def test_exec_applies_side_set_and_output_mapping():
+    # .side_set 1 opt: "set pins, 1 side 1" supplied by "out exec, 16 side 0"
+    s = make(".side_set 1 opt\nout exec, 16 side 0\nnop", init_osr=0xF801, set_base=3, sideset_base=7)
+    s.run_cycles(3)
+    assert [t.pins for t in s.trace] == [0, 0x88, 0x88]
+
+
+@needs_exec
+def test_exec_stalls_until_the_supplied_instruction_completes_and_steps_back():
+    s = make(".side_set 1\nout exec, 16 side 0\nset x, 1 side 0", init_osr=0x30A0)  # wait 1 pin, 0 side 1
+    s.config.outputs_init = False
+    s.reset()
+    s.run_cycles(4)
+    assert [t.stalled for t in s.trace] == [False, True, True, True]
+    assert s.exec_opcode == 0x30A0 and s.state.program_counter == 1  # still waiting, side-set intact
+    s.step_back()
+    s.step_back()
+    s.step_back()
+    s.step_back()
+    assert s.clock == 0 and s.exec_opcode is None
+    s.step()
+    s.set_input(0, 1)
+    s.run_cycles(2)
+    assert s.state.x_register == 1 and not any(t.stalled for t in s.trace)
+
+
+@needs_exec
+def test_exec_can_jump_and_halts_on_an_unsupported_instruction():
+    s = make("out exec, 16\nnop\nnop", init_osr=0x0002)
+    s.run_cycles(2)
+    assert s.state.program_counter == 2
+    s = make("nop\nout exec, 16", init_osr=0xC000)
+    s.run_cycles(3)
+    assert "IRQ" in s.halted and "supplied by instruction 1: irq set 0" in s.halted
+
+
+@needs_exec
+def test_breakpoint_waits_for_the_supplied_instruction():
+    s = make("out exec, 16\nnop\nnop", init_osr=0xE025)
+    assert s.run_cycles(10, breakpoints={1}) == "breakpoint"
+    assert s.clock == 2 and s.state.x_register == 5
 
 
 # -- @sim header ------------------------------------------------------------------------- #

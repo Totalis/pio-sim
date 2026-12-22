@@ -1,6 +1,6 @@
 import pytest
 
-from pio_sim.pioasm import assemble, evaluate
+from pio_sim.pioasm import assemble, disassemble, evaluate
 
 BLINK = """
 .program blink
@@ -295,3 +295,33 @@ def test_operand_separators_that_are_allowed(src, opcode):
 )
 def test_wait_polarity_defaults_to_one(src, opcode):
     assert ops(src)[0] == [opcode]
+
+
+@pytest.mark.parametrize("directive", ["", ".side_set 2", ".side_set 1 opt", ".side_set 3 opt pindirs"])
+def test_disassembly_assembles_back_to_the_same_opcode(directive):
+    side_set = assemble(f"{directive}\nnop side 0" if directive else "nop").program.side_set
+    texts = {}
+    for opcode in range(0, 0x10000, 3):  # every 3rd, which covers all instructions and side-set values
+        text = disassemble(opcode, side_set)
+        unused_side_bits = side_set.optional and not opcode >> 12 & 1 and opcode >> (8 + side_set.delay_bits) & 0x1F
+        unused_wait_bit = opcode & 0xE060 == 0xC060  # irq clear ignores its wait bit
+        if not (text.startswith(".word") or unused_side_bits or unused_wait_bit):
+            texts[opcode] = text
+    assert len(texts) > 6000
+    pad = "nop side 0\n" if directive else "nop\n"
+    items = list(texts.items())
+    for i in range(0, len(items), 32):  # 32 instructions, so that every jump target exists
+        chunk = items[i:i + 32]
+        r = assemble(f"{directive}\n" + "".join(t + "\n" for _, t in chunk) + pad * (32 - len(chunk)))
+        assert r.ok, (chunk, [d.message for d in r.errors])
+        assert r.program.opcodes[:len(chunk)] == [op for op, _ in chunk]
+
+
+def test_disassembly_of_reserved_encodings():
+    for opcode in (0x4080, 0x8001, 0xA018, 0xA080 | 4, 0xE0E0):
+        assert disassemble(opcode) == f".word 0x{opcode:04X}"
+
+
+def test_delay_on_exec_is_reported():
+    r = assemble("out exec, 16 [2]\nmov exec, x\nout x, 1 [2]")
+    assert r.ok and [d.line for d in r.warnings if "ignored" in d.message] == [1]

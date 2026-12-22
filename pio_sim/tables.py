@@ -66,8 +66,7 @@ class TraceModel(QAbstractTableModel):
             if c == 3:
                 return e.pc
             if c == 4:
-                ins = s.program.instructions
-                return ins[e.pc].text if e.pc < len(ins) else "?"
+                return s.entry_text(e)
             if c == 5:
                 return f"{e.x:#x}"
             if c == 6:

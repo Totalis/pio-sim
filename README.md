@@ -26,9 +26,10 @@ them up; change the setup in the window and *Save* writes it back to them.
 ## Conventions and limits
 - Every clock cycle is its own step: an instruction takes one cycle and each `[delay]` cycle after it is shown separately (status chip `DELAY k/n`, dashed `delay [n]` box in the PC row). An instruction samples the pins as they are during its own cycle.
 - A pin written by an instruction changes at the start of that instruction's cycle and holds through its delay.
-- One state machine is simulated. Unsupported by `pioemu` (the sim halts with a message): IRQ, WAIT IRQ, MOV to PINDIRS/EXEC, MOV STATUS, OUT EXEC.
+- One state machine is simulated. Unsupported by `pioemu` (the sim halts with a message): IRQ, WAIT IRQ, MOV to PINDIRS, MOV STATUS.
 - IN, MOV from PINS and WAIT PIN count from the IN base; WAIT GPIO and JMP PIN use absolute GPIO numbers. Inputs are sampled once per instruction.
-- IN base and MOV `::` need a `pioemu` that supports them (released 0.88.0 does not; the sim halts with a message).
+- An instruction run by `out exec` or `mov exec` is shown against the line that supplied it, as `exec: ...` in the trace and `n exec` in the waveform's PC row.
+- IN base, MOV `::`, `out exec` and `mov exec` need a `pioemu` that supports them (released 0.88.0 does not; the sim halts with a message).
 - A value written to a pin while it is an input is kept, and drives the pin once it becomes an output (open-drain buses rely on this).
 - Side-set (incl. `opt`, `pindirs`) and pin outputs are applied by this front end; everything else is executed by `pioemu`.
 

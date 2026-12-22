@@ -29,14 +29,15 @@ from typing import Deque, Dict, List, NamedTuple, Optional, Tuple
 
 import pioemu
 
-from .pioasm import Program
+from .pioasm import Instruction, Program, disassemble
 
 MAX_HISTORY = 200_000
 FIFO_DEPTH = 4
 MASK32 = 0xFFFFFFFF
 
-# Released versions of pioemu have no in_base setting and execute MOV :: as a plain MOV.
+# Released versions of pioemu have no in_base setting or EXEC, and execute MOV :: as a plain MOV.
 HAS_IN_BASE = "in_base" in inspect.signature(pioemu.emulate).parameters
+HAS_EXEC = "exec_opcode" in pioemu.State.__dataclass_fields__
 HAS_BIT_REVERSE = next(
     pioemu.emulate([0xA032], stop_when=lambda *_: False, initial_state=pioemu.State(y_register=1))  # mov x, ::y
 )[1].x_register == 0x80000000
@@ -153,6 +154,7 @@ class Snapshot(NamedTuple):
     delay_left: int = 0  # delay cycles still to run for the instruction just executed
     delay_total: int = 0
     latch: int = 0  # output value last written to each pin, whatever its direction
+    pc: int = 0  # address of the program instruction that was last executed or used EXEC
 
 
 class TraceEntry(NamedTuple):
@@ -166,6 +168,7 @@ class TraceEntry(NamedTuple):
     stalled: bool
     delay: int = 0  # k for the k-th delay cycle of the instruction, 0 for the instruction's own cycle
     delay_total: int = 0  # the instruction's [delay] length
+    exec_opcode: Optional[int] = None  # set if it ran an instruction supplied by EXEC at ``pc``
 
 
 # --------------------------------------------------------------------------- #
@@ -193,16 +196,18 @@ def unsupported_reason(opcode: int) -> Optional[str]:
             return "WAIT JMPPIN is not supported by the emulator"
     if major == 2 and ((low >> 5) & 7) in (4, 5):
         return "Reserved IN source"
-    if major == 3 and ((low >> 5) & 7) == 7:
-        return "OUT EXEC is not supported by the emulator"
+    if major == 3 and ((low >> 5) & 7) == 7 and not HAS_EXEC:
+        return "OUT EXEC is not supported by this version of pioemu"
     if major == 5:
         dest, op, src = (low >> 5) & 7, (low >> 3) & 3, low & 7
         if op == 2 and not HAS_BIT_REVERSE:
             return "MOV with bit-reverse (::) is not supported by this version of pioemu"
         if op == 3:
             return "Reserved MOV operation"
-        if dest in (3, 4):
-            return "MOV to PINDIRS/EXEC is not supported by the emulator"
+        if dest == 3:
+            return "MOV to PINDIRS is not supported by the emulator"
+        if dest == 4 and not HAS_EXEC:
+            return "MOV to EXEC is not supported by this version of pioemu"
         if src in (4, 5):
             return "MOV from STATUS is not supported by the emulator"
     if major == 7 and ((low >> 5) & 7) in (3, 5, 6, 7):
@@ -294,10 +299,13 @@ class Session:
         self._exec_opcodes = self._build_exec_opcodes()
 
     def _build_exec_opcodes(self) -> List[int]:
-        """Opcodes with side-set bits cleared (the session applies side-set)."""
+        return [self._without_side_set(op) for op in self.program.opcodes]
+
+    def _without_side_set(self, opcode: int) -> int:
+        """The opcode with its side-set bits cleared (the session applies side-set)."""
         ss = self.program.side_set
         mask = ((1 << ss.field_bits) - 1) << (8 + ss.delay_bits) if ss.field_bits else 0
-        return [op & ~mask for op in self.program.opcodes]
+        return opcode & ~mask
 
     # -- accessors --------------------------------------------------------- #
     @property
@@ -312,7 +320,29 @@ class Session:
     def tx_pos(self) -> int:
         return self.history[-1].tx_pos
 
+    @property
+    def exec_opcode(self) -> Optional[int]:
+        """The instruction supplied by OUT EXEC or MOV EXEC that runs next, if any."""
+        return getattr(self.state, "exec_opcode", None)
+
+    def _supplied_instruction(self, opcode: int, pc: int) -> Instruction:
+        """An instruction supplied by the EXEC at ``pc``, whose place in the source it takes."""
+        line = self.program.instructions[pc].line
+        return Instruction(pc, opcode, line, disassemble(opcode, self.program.side_set))
+
+    def entry_text(self, e: TraceEntry) -> str:
+        """The instruction a trace entry belongs to."""
+        if e.exec_opcode is not None:
+            return "exec: " + disassemble(e.exec_opcode, self.program.side_set)
+        return self.program.instructions[e.pc].text if e.pc < len(self.program) else "?"
+
+    def reaches(self, addrs) -> bool:
+        """Whether the next instruction comes from one of these addresses."""
+        return self.exec_opcode is None and self.state.program_counter in addrs
+
     def current_instruction(self):
+        if self.exec_opcode is not None:
+            return self._supplied_instruction(self.exec_opcode, self.history[-1].pc)
         pc = self.state.program_counter
         if 0 <= pc < len(self.program.instructions):
             return self.program.instructions[pc]
@@ -492,19 +522,23 @@ class Session:
         top = self.history[-1]
         if top.delay_left > 0:
             return self._step_delay(top)
-        pc = top.state.program_counter
-        if not 0 <= pc < len(prog.instructions):
-            return self._halt(f"PC {pc} is outside the program (0..{len(prog) - 1})")
-        ins = prog.instructions[pc]
+        ins = self.current_instruction()
+        if ins is None:
+            return self._halt(f"PC {top.state.program_counter} is outside the program (0..{len(prog) - 1})")
+        pc = ins.addr
+        supplied = self.exec_opcode  # by EXEC; runs without moving the PC
+        where = f"instruction {pc}: {ins.text}" if supplied is None else f"supplied by instruction {pc}: {ins.text}"
         reason = unsupported_reason(ins.opcode)
         if reason:
-            return self._halt(f"{reason} (instruction {pc}: {ins.text})")
+            return self._halt(f"{reason} ({where})")
 
         c = self.config
         if c.in_base and not HAS_IN_BASE:
             return self._halt("IN base is not supported by this version of pioemu")
 
         state, tx_pos = self._prepare(top)
+        if supplied is not None:
+            state = replace(state, exec_opcode=self._without_side_set(supplied))
         # WAIT, IN and PUSH/PULL stall by leaving the PC alone, but one that wraps to itself would do
         # so on completing, too. So they run with no wrap in reach, and the wrap is applied below.
         waits = (ins.opcode >> 13) & 7 in (1, 2, 4)
@@ -530,16 +564,18 @@ class Session:
         try:
             before, after = next(gen)
         except StopIteration:
-            return self._halt(f"Emulator cannot execute instruction {pc}: {ins.text}")
+            return self._halt(f"Emulator cannot execute this ({where})")
         except IndexError:
             return self._halt("PC ran past the end of the program")
 
         if waits:
-            stalled = after.program_counter == pc
-            if not stalled and pc == prog.wrap_top:
+            stalled = after.program_counter == pc if supplied is None else after.exec_opcode is not None
+            if not stalled and supplied is None and pc == prog.wrap_top:
                 after = replace(after, program_counter=prog.wrap_target)
         else:  # only an OUT waiting for autopull can still stall
             stalled = kind_of(ins.opcode) == "out" and c.autopull and self._osr_empty(before)
+        if stalled and supplied is not None:
+            after = replace(after, exec_opcode=supplied)  # with its side-set
 
         latch = top.latch
         if not stalled:
@@ -569,9 +605,10 @@ class Session:
                 stalled=stalled,
                 delay=0,
                 delay_total=delay,
+                exec_opcode=supplied,
             )
         )
-        self.history.append(Snapshot(after, tx_pos, rx_len, delay, delay, latch))
+        self.history.append(Snapshot(after, tx_pos, rx_len, delay, delay, latch, pc))
         self._trim_history()
         return True
 
@@ -587,7 +624,7 @@ class Session:
             TraceEntry(
                 clock=st.clock,
                 cycles=1,
-                pc=self.trace[-1].pc if self.trace else 0,
+                pc=top.pc,
                 pins=st.pin_values,
                 dirs=st.pin_directions,
                 x=st.x_register,
@@ -595,11 +632,18 @@ class Session:
                 stalled=False,
                 delay=k,
                 delay_total=top.delay_total,
+                exec_opcode=self.trace[-1].exec_opcode if self.trace else None,
             )
         )
         self.history.append(
             Snapshot(
-                replace(st, clock=st.clock + 1), tx_pos, top.rx_len, top.delay_left - 1, top.delay_total, top.latch
+                replace(st, clock=st.clock + 1),
+                tx_pos,
+                top.rx_len,
+                top.delay_left - 1,
+                top.delay_total,
+                top.latch,
+                top.pc,
             )
         )
         self._trim_history()
@@ -617,7 +661,9 @@ class Session:
         """The instruction occupying the machine: the one whose delay is running, otherwise
         the next one to execute (PC)."""
         if self.delay_left and self.trace:
-            pc = self.trace[-1].pc
+            pc, opcode = self.trace[-1].pc, self.trace[-1].exec_opcode
+            if opcode is not None:
+                return self._supplied_instruction(opcode, pc)
             if 0 <= pc < len(self.program.instructions):
                 return self.program.instructions[pc]
         return self.current_instruction()
@@ -686,7 +732,7 @@ class Session:
         target = self.clock + n
         first = True
         while self.clock < target:
-            if not first and self.state.program_counter in breakpoints:
+            if not first and self.reaches(breakpoints):
                 return "breakpoint"
             first = False
             if not self.step():

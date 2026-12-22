@@ -68,9 +68,9 @@ executes in, and holds through its delay cycles. A stalled instruction (WAIT, bl
 autopull/autopush) shows as one stall cycle per row.</p>
 <p><b>One state machine</b> is simulated (not a whole PIO block). The emulator's limits apply:</p>
 <ul>
-<li>IRQ, WAIT IRQ, MOV to PINDIRS/EXEC, MOV STATUS and OUT EXEC are not supported;
+<li>IRQ, WAIT IRQ, MOV to PINDIRS and MOV STATUS are not supported;
 the simulation halts and tells you where.</li>
-<li>IN base and MOV bit-reverse need a version of <code>pioemu</code> that supports them; with the released
+<li>IN base, MOV bit-reverse, OUT EXEC and MOV EXEC need a version of <code>pioemu</code> that supports them; with the released
 0.88.0 the simulation halts and says so.</li>
 <li><code>.wrap</code> after instruction 0 in a multi-instruction program is treated as end-of-program.</li>
 <li>Input pins are sampled once per instruction, so a clock that changes inside a long delay is
@@ -612,7 +612,7 @@ class MainWindow(QMainWindow):
         if self._stop_clock is not None and s.clock >= self._stop_clock:
             return "done"
         pc = s.state.program_counter
-        if not self._skip_bp_once and s.delay_left == 0 and pc in self._bp_addrs:
+        if not self._skip_bp_once and s.delay_left == 0 and s.reaches(self._bp_addrs):
             # Stop on reaching the instruction, not again on every cycle it spends stalled.
             last = s.trace[-1] if s.trace else None
             if not (last and last.stalled and last.pc == pc):
@@ -854,7 +854,7 @@ class MainWindow(QMainWindow):
             s = self.session
             lines = ["clock,cycles,pc,instruction,x,y,gpio,stalled\n"]
             for e in s.trace:
-                text = s.program.instructions[e.pc].text.replace('"', "'") if e.pc < len(s.program) else ""
+                text = s.entry_text(e).replace('"', "'")
                 lines.append(f'{e.clock},{e.cycles},{e.pc},"{text}",{e.x},{e.y},0x{e.pins:08X},{int(e.stalled)}\n')
             if self._write_export(path, "".join(lines)):
                 self.status_msg.setText(f"Wrote {path}")
@@ -972,8 +972,9 @@ class MainWindow(QMainWindow):
                 f"<span style='color:{T.DIM}'>next: PC {st.program_counter} →</span> {nxt}"
             )
         elif ins:
+            source = f"PC {st.program_counter}" if s.exec_opcode is None else f"exec from {ins.addr}"
             self.next_lbl.setText(
-                f"<span style='color:{T.DIM}'>PC {st.program_counter} →</span> "
+                f"<span style='color:{T.DIM}'>{source} →</span> "
                 f"<b>{escape(ins.text)}</b>  <span style='color:{T.FAINT}'>0x{ins.opcode:04X}</span>"
             )
         else:

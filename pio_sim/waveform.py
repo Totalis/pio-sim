@@ -361,7 +361,10 @@ class WaveCanvas(QWidget):
             p.drawRoundedRect(r, 3, 3)
             if r.width() > 14:
                 p.setPen(T.qc(T.TEXT))
-                label = f"{e.pc}" + (" stall" if stalled and r.width() > 52 else "")
+                name = f"{e.pc}" if e.exec_opcode is None else f"{e.pc} exec"
+                fm = p.fontMetrics()
+                labels = ([f"{name} stall"] if stalled else []) + [name, f"{e.pc}"]
+                label = next((t for t in labels if fm.horizontalAdvance(t) + 6 <= r.width()), f"{e.pc}")
                 p.drawText(r, Qt.AlignCenter, label)
             i = j + 1
 

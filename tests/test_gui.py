@@ -9,7 +9,7 @@ from PySide6.QtGui import QTextCursor, QTextDocument, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from pio_sim import theme as T
+from pio_sim import engine, theme as T
 from pio_sim.engine import Pattern, Wave
 from pio_sim.examples import EXAMPLES
 from pio_sim.main_window import MainWindow
@@ -185,6 +185,23 @@ def test_pin_roles_wrap_past_gpio31(win):
     assert [p for p, r in sorted(win.pins.roles.items()) if "S" in r] == [0, 30, 31]
     win._step_once()
     assert win.pins.values == 0xC0000001
+
+
+@pytest.mark.skipif(not engine.HAS_EXEC, reason="this pioemu has no EXEC")
+def test_exec_is_shown_against_the_line_that_supplied_it(win):
+    win._load_source("nop\nout exec, 16\nnop\n")
+    win.config.autopull.setChecked(True)
+    win.session.push_tx(0xE225)  # set x, 5 [2]
+    win._step_once()
+    win._step_once()
+    assert "exec from 1" in win.next_lbl.text() and "set x, 5 [2]" in win.next_lbl.text()
+    assert win.editor.exec_line == 2
+    win._step_once()
+    assert "delaying after" in win.next_lbl.text() and "set x, 5 [2]" in win.next_lbl.text()
+    assert win.editor.exec_line == 2
+    model = win.trace.model_
+    assert model.index(model.rowCount() - 1, 4).data() == "exec: set x, 5 [2]"
+    win.wave.canvas.grab()  # paints the exec label
 
 
 def test_in_base_setting_moves_the_pins_in_the_hint(win):

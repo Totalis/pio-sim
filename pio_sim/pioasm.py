@@ -518,6 +518,8 @@ class _Assembler:
         dfield = (side_field << ss.delay_bits) | delay
 
         op, arg = self.encode_body(mnem, rest, line, st)
+        if delay and (op, arg >> 5) in ((3, _OUT_DESTS["exec"]), (5, _MOV_DESTS["exec"])):
+            self.warn(line, f"The delay on '{mnem} exec' is ignored; put it on the instruction that is executed")
         opcode = (op << 13) | (dfield << 8) | arg
         return Instruction(st.addr, opcode, line, st.text, delay, side_val)
 
@@ -614,6 +616,65 @@ class _Assembler:
             v = self.ev(m.group(2), line, lo=0, hi=31, what="set value")
             return 7, (_SET_DESTS[key] << 5) | v
         raise AsmError(f"Unknown instruction '{mnem}'", line)
+
+
+def _name(table: Dict[str, int], code: int) -> str:
+    """The name encoded as ``code``; ValueError if there is none."""
+    return next((name for name, c in table.items() if c == code), "") or _reserved()
+
+
+def _reserved():
+    raise ValueError("reserved encoding")
+
+
+def _disassemble_body(major: int, low: int) -> str:
+    dest, low5 = low >> 5, low & 0x1F
+    bits = low5 or 32
+    if major == 0:
+        cond = ["", "!x, ", "x--, ", "!y, ", "y--, ", "x!=y, ", "pin, ", "!osre, "][dest]
+        return f"jmp {cond}{low5}"
+    if major == 1:
+        src = dest & 3
+        if src == 3 or (src == 2 and low5 & 0x08):
+            _reserved()
+        index = f"{low5 & 7}{' rel' if low5 & 0x10 else ''}" if src == 2 else low5
+        return f"wait {low >> 7} {['gpio', 'pin', 'irq'][src]} {index}"
+    if major == 2:
+        return f"in {_name(_IN_SOURCES, dest)}, {bits}"
+    if major == 3:
+        return f"out {_name(_OUT_DESTS, dest)}, {bits}"
+    if major == 4:
+        if low5:
+            _reserved()
+        name, flag = ("pull", " ifempty") if low & 0x80 else ("push", " iffull")
+        return f"{name}{flag if low & 0x40 else ''} {'block' if low & 0x20 else 'noblock'}"
+    if major == 5:
+        if low == 0x42:
+            return "nop"
+        op = (low >> 3) & 3
+        if op == 3:
+            _reserved()
+        return f"mov {_name(_MOV_DESTS, dest)}, {['', '~', '::'][op]}{_name(_MOV_SRCS, low & 7)}"
+    if major == 6:
+        if low & 0x88:
+            _reserved()
+        mode = "clear" if low & 0x40 else "wait" if low & 0x20 else "set"
+        return f"irq {mode} {low & 7}{' rel' if low & 0x10 else ''}"
+    return f"set {_name(_SET_DESTS, dest)}, {low5}"
+
+
+def disassemble(opcode: int, side_set: Optional[SideSet] = None) -> str:
+    """Source text for an opcode, given the program's side-set; ``.word`` if it has none."""
+    ss = side_set or SideSet()
+    try:
+        text = _disassemble_body((opcode >> 13) & 7, opcode & 0xFF)
+    except ValueError:
+        return f".word 0x{opcode:04X}"
+    field = (opcode >> 8) & 0x1F
+    side, delay = field >> ss.delay_bits, field & ((1 << ss.delay_bits) - 1)
+    if ss.count and (not ss.optional or side >> ss.count):
+        text += f" side {side & ((1 << ss.count) - 1)}"
+    return text + (f" [{delay}]" if delay else "")
 
 
 def assemble(source: str) -> AsmResult:
