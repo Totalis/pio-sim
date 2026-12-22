@@ -393,6 +393,36 @@ def test_mov_pins_uses_the_out_mapping():
     assert [t.pins for t in s.trace] == [0, 0x300, 0x300]
 
 
+@pytest.mark.parametrize("src, cfg", [
+    ("set pins, 31", dict(set_base=30, set_count=5)),
+    ("out pins, 5", dict(out_base=30, out_count=5, init_osr=31)),
+    ("mov pins, x", dict(out_base=30, out_count=5, init_x=0xFFFFFFFF)),
+    (".side_set 5\nnop side 31", dict(sideset_base=30)),
+])
+def test_output_pins_wrap_past_gpio31(src, cfg):
+    s = make(src, **cfg)
+    assert s.state.pin_directions & 0xC0000007 == 0xC0000007  # mapped pins start as outputs
+    s.step()
+    assert s.state.pin_values == 0xC0000007
+
+
+@pytest.mark.parametrize("src, cfg", [
+    ("set pindirs, 21", dict(set_base=30, set_count=5)),
+    ("out pindirs, 5", dict(out_base=30, out_count=5, init_osr=21)),
+    (".side_set 5 pindirs\nnop side 21", dict(sideset_base=30)),
+])
+def test_pin_directions_wrap_past_gpio31(src, cfg):
+    s = make(src, outputs_init=False, **cfg)
+    s.step()
+    assert s.state.pin_directions == 0x40000005  # 0b10101 from GPIO30: pins 30, 0 and 2
+
+
+def test_out_stalled_on_autopull_leaves_the_pins_alone():
+    s = make("out pindirs, 4", out_base=30, out_count=4, autopull=True, outputs_init=False)
+    s.step()
+    assert s.trace[-1].stalled and s.state.pin_directions == 0
+
+
 # -- @sim header ------------------------------------------------------------------------- #
 
 

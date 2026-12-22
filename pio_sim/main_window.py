@@ -70,7 +70,6 @@ autopull/autopush) shows as one stall cycle per row.</p>
 <ul>
 <li>IRQ, WAIT IRQ, MOV to PINDIRS/EXEC, MOV STATUS and OUT EXEC are not supported;
 the simulation halts and tells you where.</li>
-<li>OUT, SET and side-set pins do not wrap past GPIO31.</li>
 <li>IN base and MOV bit-reverse need a version of <code>pioemu</code> that supports them; with the released
 0.88.0 the simulation halts and says so.</li>
 <li><code>.wrap</code> after instruction 0 in a multi-instruction program is treated as end-of-program.</li>
@@ -928,8 +927,8 @@ class MainWindow(QMainWindow):
         roles: Dict[int, str] = {}
 
         def add(base, count, tag):
-            for p in range(base, min(32, base + count)):
-                roles[p] = roles.get(p, "") + tag
+            for p in range(base, base + count):
+                roles[p % 32] = roles.get(p % 32, "") + tag
 
         add(c.out_base, c.out_count, "O")
         add(c.set_base, c.set_count, "S")

@@ -9,6 +9,8 @@ and keeps a snapshot history.
 Things handled here rather than by the library:
   * side-set (so ``.side_set N opt`` and ``pindirs`` work) -- the opcode handed to
     the library has its side-set bits cleared and the session applies them;
+  * the OUT and SET pin mapping -- the library writes from GPIO0 up and the session moves the
+    result to the mapped pins, as released versions neither wrap past GPIO31 nor map MOV PINS;
   * external pin drivers (static levels and square-wave clocks);
   * the output latch: what OUT/SET/MOV/side-set last wrote to each pin, kept apart from the
     level on the pin so that it survives while the pin is an input (open-drain buses);
@@ -26,7 +28,6 @@ from dataclasses import dataclass, field, replace
 from typing import Deque, Dict, List, NamedTuple, Optional, Tuple
 
 import pioemu
-from pioemu.bit_operations import update_bits_32
 
 from .pioasm import Program
 
@@ -209,15 +210,24 @@ def unsupported_reason(opcode: int) -> Optional[str]:
     return None
 
 
-def pin_mask(base: int, count: int) -> int:
-    if count <= 0:
-        return 0
-    return (((1 << count) - 1) << base) & MASK32
-
-
 def rotate_right(value: int, count: int) -> int:
     """The 32 pins as IN, MOV and WAIT PIN see them with an IN base of ``count``."""
     return ((value >> count) | (value << (32 - count))) & MASK32
+
+
+def rotate_left(value: int, count: int) -> int:
+    return rotate_right(value & MASK32, 32 - count)
+
+
+def pin_mask(base: int, count: int) -> int:
+    """``count`` pins from ``base`` up, wrapping past GPIO31."""
+    return rotate_left((1 << count) - 1, base)
+
+
+def write_pins(value: int, new: int, base: int, count: int) -> int:
+    """``value`` with the low ``count`` bits of ``new`` written to the pins from ``base`` up."""
+    mask = pin_mask(base, count)
+    return (value & ~mask) | (rotate_left(new, base) & mask)
 
 
 def merge_pins(latch: int, dirs: int, inputs: int) -> int:
@@ -508,10 +518,10 @@ class Session:
             pull_threshold=c.pull_threshold,
             shift_isr_right=c.shift_isr_right,
             shift_osr_right=c.shift_osr_right,
-            out_base=c.out_base,
-            out_count=c.out_count,
-            set_base=c.set_base,
-            set_count=c.set_count,
+            out_base=0,  # _map_outputs applies the pin mapping
+            out_count=32,
+            set_base=0,
+            set_count=5,
             jmp_pin=c.jmp_pin,
             **({"in_base": c.in_base} if HAS_IN_BASE else {}),
             wrap_target=prog.wrap_target,
@@ -531,7 +541,9 @@ class Session:
         else:  # only an OUT waiting for autopull can still stall
             stalled = kind_of(ins.opcode) == "out" and c.autopull and self._osr_empty(before)
 
-        latch = top.latch if stalled else self._latch_after(top.latch, ins.opcode, after)
+        latch = top.latch
+        if not stalled:
+            after, latch = self._map_outputs(before, after, latch, ins.opcode)
         after, latch = self._apply_side_set(after, latch, ins.opcode)
         inputs = self.effective_inputs(before.clock)
         # The library folds the delay into one step; split it back out so each delay cycle
@@ -617,21 +629,26 @@ class Session:
             del self.trace[:drop]
             self.trimmed += drop
 
-    def _latch_after(self, latch: int, opcode: int, after: pioemu.State) -> int:
-        """The output latch once this instruction has written its pins (side-set not included).
+    def _map_outputs(
+        self, before: pioemu.State, after: pioemu.State, latch: int, opcode: int
+    ) -> Tuple[pioemu.State, int]:
+        """Move what OUT, MOV or SET wrote from GPIO0 up to the mapped pins; returns (state, latch).
 
         ``pioemu`` has a single pin_values word, so its result mixes written and sampled bits;
         only the bits this instruction actually writes are taken from it."""
         major, dest, c = (opcode >> 13) & 7, (opcode >> 5) & 7, self.config
-        if dest != 0 or major not in (3, 5, 7):  # not OUT / MOV / SET to PINS
-            return latch
-        if major == 5:  # the library writes MOV PINS to GPIO0..31; hardware uses the OUT mapping
-            return update_bits_32(latch, after.pin_values, c.out_base, c.out_count)
-        if major == 3:
-            mask = pin_mask(c.out_base, c.out_count)
+        if major in (3, 5):  # OUT, MOV
+            base, count = c.out_base, c.out_count
+        elif major == 7:  # SET
+            base, count = c.set_base, c.set_count
         else:
-            mask = pin_mask(c.set_base, c.set_count)
-        return (latch & ~mask) | (after.pin_values & mask)
+            return after, latch
+        if dest == 0:  # PINS
+            latch = write_pins(latch, after.pin_values, base, count)
+        elif dest == 4 and major != 5:  # PINDIRS
+            dirs = write_pins(before.pin_directions, after.pin_directions, base, count)
+            after = replace(after, pin_directions=dirs)
+        return after, latch
 
     def _apply_side_set(self, state: pioemu.State, latch: int, opcode: int) -> Tuple[pioemu.State, int]:
         """Apply side-set to the pin directions or the output latch; returns (state, latch)."""
@@ -645,8 +662,8 @@ class Session:
             fld &= (1 << ss.count) - 1
         base = self.config.sideset_base
         if ss.pindirs:
-            return replace(state, pin_directions=update_bits_32(state.pin_directions, fld, base, ss.count)), latch
-        return state, update_bits_32(latch, fld, base, ss.count)
+            return replace(state, pin_directions=write_pins(state.pin_directions, fld, base, ss.count)), latch
+        return state, write_pins(latch, fld, base, ss.count)
 
     def step_back(self) -> bool:
         if len(self.history) <= 1:

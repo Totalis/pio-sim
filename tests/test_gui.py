@@ -180,6 +180,13 @@ def test_input_toggle_updates_pin_grid_hint_and_waveform_without_stepping(win, a
     assert "0b0110" in win.hint_lbl.text()
 
 
+def test_pin_roles_wrap_past_gpio31(win):
+    win._load_source("; @sim set_base=30 set_count=3\nset pins, 7\n")
+    assert [p for p, r in sorted(win.pins.roles.items()) if "S" in r] == [0, 30, 31]
+    win._step_once()
+    assert win.pins.values == 0xC0000001
+
+
 def test_in_base_setting_moves_the_pins_in_the_hint(win):
     win._load_source("in pins, 3\n")
     win.config.outputs_init.setChecked(False)
