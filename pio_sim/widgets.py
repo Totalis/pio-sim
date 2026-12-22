@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QSizePolicy,
     QSpinBox,
@@ -403,6 +404,59 @@ class WordSpin(QDoubleSpinBox):
         return (QValidator.Acceptable if ok else QValidator.Invalid), text, pos
 
 
+def format_pins(mask: int) -> str:
+    """The pins in a mask, as in ``0, 4-7``."""
+    pins = [n for n in range(32) if (mask >> n) & 1]
+    runs: List[List[int]] = []
+    for n in pins:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ", ".join(f"{a}" if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def parse_pins(text: str) -> int:
+    """The mask for a list of pins such as ``0, 4-7``; ValueError if it is not one."""
+    mask = 0
+    for part in filter(None, (p.strip() for p in text.split(","))):
+        first, dash, last = part.partition("-")
+        a = int(first)
+        b = int(last) if dash else a
+        if not 0 <= a <= b <= 31:
+            raise ValueError(f"not a range of pins within 0..31: {part}")
+        mask |= ((1 << (b - a + 1)) - 1) << a
+    return mask
+
+
+class PinListEdit(QLineEdit):
+    """A set of GPIO pins, typed as in ``0, 4-7``. Text that is not (yet) one changes nothing."""
+
+    maskChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._mask = 0
+        self.textEdited.connect(self._edited)
+        self.editingFinished.connect(lambda: self.setText(format_pins(self._mask)))
+
+    def mask(self) -> int:
+        return self._mask
+
+    def setMask(self, mask: int):
+        self._mask = mask
+        self.setText(format_pins(mask))
+
+    def _edited(self, text: str):
+        try:
+            mask = parse_pins(text)
+        except ValueError:
+            return
+        if mask != self._mask:
+            self._mask = mask
+            self.maskChanged.emit()
+
+
 class ConfigPanel(QWidget):
     changed = Signal()
 
@@ -451,6 +505,26 @@ class ConfigPanel(QWidget):
         note.setStyleSheet(f"color: {T.FAINT}; font-size: 11px;")
         pins.body.addWidget(note)
         lay.addWidget(pins)
+
+        timing = Card("Input timing")
+        self.input_delay = QCheckBox("Delay inputs like the hardware")
+        self.input_delay.setToolTip(
+            "Programs see outside signals 2 cycles late, and their own outputs 4 cycles after writing them.\n"
+            "For a program that runs at the full system clock (clock divider 1)."
+        )
+        self.sync_bypass = PinListEdit()
+        self.sync_bypass.setPlaceholderText("none")
+        self.sync_bypass.setToolTip(
+            "Pins whose input synchronizer is bypassed, such as 0, 4-7 (INPUT_SYNC_BYPASS): 2 cycles less delay"
+        )
+        self.sync_bypass.setFixedWidth(150)
+        self.input_delay.toggled.connect(self.sync_bypass.setEnabled)
+        self.sync_bypass.setEnabled(False)
+        self.input_delay.toggled.connect(self._emit)
+        self.sync_bypass.maskChanged.connect(self._emit)
+        timing.body.addWidget(self.input_delay)
+        timing.body.addLayout(row("Bypass on", dim_label("gpio"), self.sync_bypass))
+        lay.addWidget(timing)
 
         shift = Card("Shift registers")
         self.isr_dir, self.osr_dir = ConfigCombo(), ConfigCombo()
@@ -504,6 +578,8 @@ class ConfigPanel(QWidget):
         self.side_base.setValue(c.sideset_base)
         self.jmp_pin.setValue(c.jmp_pin)
         self.outputs_init.setChecked(c.outputs_init)
+        self.input_delay.setChecked(c.input_delay)
+        self.sync_bypass.setMask(c.sync_bypass)
         self.isr_dir.setCurrentIndex(0 if c.shift_isr_right else 1)
         self.osr_dir.setCurrentIndex(0 if c.shift_osr_right else 1)
         self.autopush.setChecked(c.autopush)
@@ -523,6 +599,7 @@ class ConfigPanel(QWidget):
         c.set_base, c.set_count = self.set_base.value(), self.set_count.value()
         c.sideset_base, c.jmp_pin = self.side_base.value(), self.jmp_pin.value()
         c.outputs_init = self.outputs_init.isChecked()
+        c.input_delay, c.sync_bypass = self.input_delay.isChecked(), self.sync_bypass.mask()
         c.shift_isr_right = self.isr_dir.currentIndex() == 0
         c.shift_osr_right = self.osr_dir.currentIndex() == 0
         c.autopush, c.push_threshold = self.autopush.isChecked(), self.push_thr.value()

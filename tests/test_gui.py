@@ -9,10 +9,11 @@ from PySide6.QtGui import QTextCursor, QTextDocument, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from pio_sim import engine, theme as T
+from pio_sim import engine, simfile, theme as T
 from pio_sim.engine import Pattern, Wave
 from pio_sim.examples import EXAMPLES
 from pio_sim.main_window import MainWindow
+from pio_sim.widgets import format_pins, parse_pins
 
 
 @pytest.fixture(scope="module")
@@ -218,6 +219,46 @@ def test_in_base_setting_moves_the_pins_in_the_hint(win):
     assert "GPIO2 =" in win.hint_lbl.text()  # absolute
     win._load_source("; @sim in_base=30\nmov x, pins\n")
     assert "GPIO29…GPIO30" in win.hint_lbl.text()
+
+
+def test_input_delay_setting(win):
+    c = win.config
+    assert not c.input_delay.isChecked() and not c.sync_bypass.isEnabled()
+    win._load_source("; @sim outputs_init=false input_delay=true sync_bypass=0xF1\nmov x, pins\n")
+    assert c.input_delay.isChecked() and c.sync_bypass.isEnabled() and c.sync_bypass.text() == "0, 4-7"
+    win._step_once(); win._step_once()
+    win._toggle_input(1)
+    assert "0x00000000" in win.hint_lbl.text() and "input delay" in win.hint_lbl.text()
+    win._step_once(); win._step_once()
+    assert "0x00000002" in win.hint_lbl.text() and "input delay" not in win.hint_lbl.text()
+    c.sync_bypass.selectAll()
+    QTest.keyClicks(c.sync_bypass, "1, 30-31")
+    assert win.session.config.sync_bypass == 0xC0000002
+    QTest.keyClicks(c.sync_bypass, ", 99")  # not a pin: keeps the last good value
+    assert win.session.config.sync_bypass & 0xC0000002 == 0xC0000002
+    QTest.keyClick(c.sync_bypass, Qt.Key_Return)
+    assert "99" not in c.sync_bypass.text()
+
+
+def test_input_delay_settings_are_saved(win):
+    win._load_source("mov x, pins\n")
+    win.config.input_delay.setChecked(True)
+    win.config.sync_bypass.setMask(0x3)
+    win.config.changed.emit()
+    setup = simfile.SimSetup()
+    setup.config = win.session.config
+    assert "input_delay=true sync_bypass=0x3" in simfile.format_header(setup)
+
+
+@pytest.mark.parametrize("text, mask", [("", 0), ("0", 1), ("0, 4-7", 0xF1), ("31", 1 << 31), ("0-31", 0xFFFFFFFF)])
+def test_pin_lists(text, mask):
+    assert parse_pins(text) == mask and format_pins(mask) == text
+
+
+@pytest.mark.parametrize("text", ["32", "-1", "7-4", "a", "1-", "1 2"])
+def test_bad_pin_lists(text):
+    with pytest.raises(ValueError):
+        parse_pins(text)
 
 
 def test_delay_state_chip_and_marker(win):

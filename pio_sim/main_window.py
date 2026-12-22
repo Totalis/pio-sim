@@ -73,6 +73,8 @@ the simulation halts and tells you where.</li>
 <li>IN base, MOV bit-reverse, OUT EXEC and MOV EXEC need a version of <code>pioemu</code> that supports them; with the released
 0.88.0 the simulation halts and says so.</li>
 <li><code>.wrap</code> after instruction 0 in a multi-instruction program is treated as end-of-program.</li>
+<li>Programs see pin changes at once, unless <i>Delay inputs like the hardware</i> is on in the state
+machine config. There is no clock divider: the delay is that of a program running at the full system clock.</li>
 <li>Input pins are sampled once per instruction, so a clock that changes inside a long delay is
 seen at the next instruction boundary.</li>
 </ul>
@@ -885,9 +887,17 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ refresh --
     def _pin_hint(self, ins) -> Optional[str]:
-        """What the next instruction would read from the pins, given the inputs set right now."""
+        """What the next instruction would read from the pins, and whether that is out of date."""
         s = self.session
-        values, _ = s.pin_view()
+        values = s.observed_pins()
+        hint = self._pin_reading(ins, values)
+        if hint and hint != self._pin_reading(ins, s.pin_view()[0]):
+            hint += f" <span style='color:{T.AMBER}'>· the pins have changed since (input delay)</span>"
+        return hint
+
+    def _pin_reading(self, ins, values: int) -> Optional[str]:
+        """What an instruction would read from pins at these levels."""
+        s = self.session
         op = ins.opcode
         major, low = (op >> 13) & 7, op & 0xFF
         base = s.config.in_base

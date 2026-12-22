@@ -495,6 +495,64 @@ def test_breakpoint_waits_for_the_supplied_instruction():
     assert s.clock == 2 and s.state.x_register == 5
 
 
+# -- input delay --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("cfg, seen_at", [
+    ({}, 10), (dict(sync_bypass=1), 10), (dict(input_delay=True), 12),
+    (dict(input_delay=True, sync_bypass=1), 10), (dict(input_delay=True, sync_bypass=2), 12)])
+@pytest.mark.parametrize("src, done", [
+    ("mov x, pins", lambda s: s.state.x_register & 1),
+    ("in pins, 1", lambda s: s.state.input_shift_register.contents),
+    ("wait 1 gpio, 0\nnop", lambda s: s.state.program_counter == 1),
+    ("again: jmp pin, seen\njmp again\nseen: nop", lambda s: s.state.program_counter == 2),
+])
+def test_input_delay_of_outside_signals(src, done, cfg, seen_at):
+    s = make(src, outputs_init=False, **cfg)
+    s.run_cycles(10)
+    s.set_input(0, 1)  # from cycle 10 on
+    while not done(s):
+        assert s.step() and s.clock < 30
+    assert s.trace[-1].clock == seen_at
+    assert [t.pins & 1 for t in s.trace][9:11] == [0, 1]  # the pin itself is not late
+
+
+@pytest.mark.parametrize("cfg, delay", [
+    ({}, 1), (dict(input_delay=True), 4), (dict(input_delay=True, sync_bypass=1), 2)])
+@pytest.mark.parametrize("cycles", [0, 1, 2, 3, 6])
+def test_input_delay_of_own_outputs(cycles, cfg, delay):
+    s = make(f"set pins, 1 [{cycles}]\n" + "mov x, pins\n" * 8, **cfg)
+    while not s.state.x_register:
+        assert s.step() and s.clock < 30
+    assert s.trace[-1].clock == max(delay, cycles + 1)
+
+
+def test_input_delay_of_pin_directions_and_stepping_back():
+    s = make("set pindirs, 0\n" + "mov x, pins\n" * 8, input_delay=True)  # low output, high input
+    s.set_input(0, 1)
+    s.run_cycles(5)
+    assert s.state.x_register == 1
+    for _ in range(2):
+        s.step_back()
+    s.run_cycles(1)
+    assert s.clock == 4 and s.state.x_register == 0
+    s.run_cycles(1)
+    assert s.state.x_register == 1
+
+
+def test_input_delay_shows_in_the_loopback_example():
+    def received(**cfg):
+        s = make(""".side_set 1
+            out pins, 1 side 0 [1]
+            in pins, 1 side 1 [1]""", sideset_base=1, shift_osr_right=False, shift_isr_right=False, autopull=True,
+                 pull_threshold=8, autopush=True, push_threshold=8, **cfg)
+        s.tx_queue = [0xA5000000, 0]
+        s.run_cycles(80)
+        return s.rx_log[0][1]
+    assert received() == received(input_delay=True, sync_bypass=1) == 0xA5
+    assert received(input_delay=True) == 0xA5 >> 1  # each bit is read one bit late
+
+
 # -- @sim header ------------------------------------------------------------------------- #
 
 

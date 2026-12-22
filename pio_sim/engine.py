@@ -54,6 +54,8 @@ class SMConfig:
     set_count: int = 1
     sideset_base: int = 0
     jmp_pin: int = 0
+    input_delay: bool = False  # programs see the pins as late as they do on the hardware
+    sync_bypass: int = 0  # with input_delay: mask of the pins whose input synchronizer is bypassed
     shift_isr_right: bool = True
     shift_osr_right: bool = True
     autopush: bool = False
@@ -446,6 +448,27 @@ class Session:
         dirs = self.state.pin_directions
         return merge_pins(self.history[-1].latch, dirs, self.effective_inputs()), dirs
 
+    def observed_pins(self) -> int:
+        """Levels on the pins as the next instruction sees them.
+
+        With ``input_delay``, external levels are seen 2 cycles late and what the program wrote 4
+        cycles after writing it; bypassing a pin's synchronizer takes 2 cycles off both (sections
+        3.5.6.1 and 3.5.6.3 of the RP2040 datasheet)."""
+        c = self.config
+        if not c.input_delay:
+            return self.pin_view()[0]
+        seen = self._past_pins(4, 2)
+        if c.sync_bypass:
+            seen = (seen & ~c.sync_bypass) | (self._past_pins(2, 0) & c.sync_bypass)
+        return seen
+
+    def _past_pins(self, output_delay: int, input_delay: int) -> int:
+        """Outputs as written up to ``output_delay`` cycles ago, inputs as they were ``input_delay``
+        cycles ago. Before the start, the pins are taken to have been as they were then."""
+        past = self.history[max(0, len(self.history) - output_delay)]  # [-1] has the last cycle's writes
+        inputs = self.effective_inputs(max(0, self.clock - input_delay))
+        return merge_pins(past.latch, past.state.pin_directions, inputs)
+
     # -- editing the live state (paused) ----------------------------------- #
     def _replace_top(self, **changes):
         top = self.history[-1]
@@ -537,6 +560,8 @@ class Session:
             return self._halt("IN base is not supported by this version of pioemu")
 
         state, tx_pos = self._prepare(top)
+        if c.input_delay:
+            state = replace(state, pin_values=self.observed_pins())  # the real levels go back in below
         if supplied is not None:
             state = replace(state, exec_opcode=self._without_side_set(supplied))
         # WAIT, IN and PUSH/PULL stall by leaving the PC alone, but one that wraps to itself would do

@@ -164,7 +164,8 @@ def format_header(setup: SimSetup) -> str:
     items = []
     for k, v in setup.config.to_dict().items():
         if v != getattr(default, k):
-            items.append(f"{k}={str(v).lower() if isinstance(v, bool) else v}")
+            text = str(v).lower() if isinstance(v, bool) else f"0x{v:X}" if k == "sync_bypass" else v
+            items.append(f"{k}={text}")
     lines = []
     if items:
         lines.append("; @sim " + " ".join(items))
