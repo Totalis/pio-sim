@@ -509,7 +509,8 @@ class ConfigPanel(QWidget):
         timing = Card("Input timing")
         self.input_delay = QCheckBox("Delay inputs like the hardware")
         self.input_delay.setToolTip(
-            "Programs see outside signals 2 cycles late, and their own outputs 4 cycles after writing them.\n"
+            "Programs see outside signals 3 cycles late, and their own outputs 4 cycles after writing them.\n"
+            "WAIT GPIO and JMP PIN see both 1 cycle sooner.\n"
             "For a program that runs at the full system clock (clock divider 1)."
         )
         self.sync_bypass = PinListEdit()

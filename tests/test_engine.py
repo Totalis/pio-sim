@@ -452,6 +452,17 @@ def test_exec_runs_the_supplied_instruction_without_moving_the_pc(src, cfg):
 
 
 @needs_exec
+def test_delay_on_exec_comes_before_the_supplied_instruction():  # as on an RP2040, unlike its datasheet
+    s = make("mov exec, y [2]\nnop", init_y=0xE125)  # set x, 5 [1]
+    s.step()
+    assert s.delay_left == 2 and s.active_instruction().text == "mov exec, y [2]"
+    s.run_cycles(5)
+    assert [(s.entry_text(t), t.delay, t.x) for t in s.trace] == [
+        ("mov exec, y [2]", 0, 0), ("mov exec, y [2]", 1, 0), ("mov exec, y [2]", 2, 0),
+        ("exec: set x, 5 [1]", 0, 5), ("exec: set x, 5 [1]", 1, 5), ("nop", 0, 5)]
+
+
+@needs_exec
 def test_exec_applies_side_set_and_output_mapping():
     # .side_set 1 opt: "set pins, 1 side 1" supplied by "out exec, 16 side 0"
     s = make(".side_set 1 opt\nout exec, 16 side 0\nnop", init_osr=0xF801, set_base=3, sideset_base=7)
@@ -498,22 +509,23 @@ def test_breakpoint_waits_for_the_supplied_instruction():
 # -- input delay --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("cfg, seen_at", [
-    ({}, 10), (dict(sync_bypass=1), 10), (dict(input_delay=True), 12),
-    (dict(input_delay=True, sync_bypass=1), 10), (dict(input_delay=True, sync_bypass=2), 12)])
-@pytest.mark.parametrize("src, done", [
-    ("mov x, pins", lambda s: s.state.x_register & 1),
-    ("in pins, 1", lambda s: s.state.input_shift_register.contents),
-    ("wait 1 gpio, 0\nnop", lambda s: s.state.program_counter == 1),
-    ("again: jmp pin, seen\njmp again\nseen: nop", lambda s: s.state.program_counter == 2),
+@pytest.mark.parametrize("cfg, late", [
+    ({}, 0), (dict(sync_bypass=1), 0), (dict(input_delay=True), 3),
+    (dict(input_delay=True, sync_bypass=1), 1), (dict(input_delay=True, sync_bypass=2), 3)])
+@pytest.mark.parametrize("src, done, sooner", [
+    ("mov x, pins", lambda s: s.state.x_register & 1, 0),
+    ("in pins, 1", lambda s: s.state.input_shift_register.contents, 0),
+    ("wait 1 pin, 0\nnop", lambda s: s.state.program_counter == 1, 0),
+    ("wait 1 gpio, 0\nnop", lambda s: s.state.program_counter == 1, 1),
+    ("again: jmp pin, seen\njmp again\nseen: nop", lambda s: s.state.program_counter == 2, 1),
 ])
-def test_input_delay_of_outside_signals(src, done, cfg, seen_at):
+def test_input_delay_of_outside_signals(src, done, sooner, cfg, late):
     s = make(src, outputs_init=False, **cfg)
     s.run_cycles(10)
     s.set_input(0, 1)  # from cycle 10 on
     while not done(s):
         assert s.step() and s.clock < 30
-    assert s.trace[-1].clock == seen_at
+    assert s.trace[-1].clock == 10 + late - (sooner if "input_delay" in cfg else 0)
     assert [t.pins & 1 for t in s.trace][9:11] == [0, 1]  # the pin itself is not late
 
 
@@ -525,6 +537,15 @@ def test_input_delay_of_own_outputs(cycles, cfg, delay):
     while not s.state.x_register:
         assert s.step() and s.clock < 30
     assert s.trace[-1].clock == max(delay, cycles + 1)
+
+
+@pytest.mark.parametrize("cfg, delay", [(dict(input_delay=True), 3), (dict(input_delay=True, sync_bypass=1), 1)])
+def test_wait_gpio_and_jmp_pin_see_own_outputs_a_cycle_sooner(cfg, delay):
+    for src in ("set pins, 1\nwait 1 gpio, 0\nnop", "set pins, 1\nagain: jmp pin, seen\njmp again\nseen: nop"):
+        s = make(src, **cfg)
+        while s.current_instruction().text != "nop":
+            assert s.step() and s.clock < 30
+        assert s.trace[-1].clock == delay
 
 
 def test_input_delay_of_pin_directions_and_stepping_back():

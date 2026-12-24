@@ -229,7 +229,8 @@ def test_input_delay_setting(win):
     win._step_once(); win._step_once()
     win._toggle_input(1)
     assert "0x00000000" in win.hint_lbl.text() and "input delay" in win.hint_lbl.text()
-    win._step_once(); win._step_once()
+    for _ in range(3):
+        win._step_once()
     assert "0x00000002" in win.hint_lbl.text() and "input delay" not in win.hint_lbl.text()
     c.sync_bypass.selectAll()
     QTest.keyClicks(c.sync_bypass, "1, 30-31")

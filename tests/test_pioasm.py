@@ -320,8 +320,3 @@ def test_disassembly_assembles_back_to_the_same_opcode(directive):
 def test_disassembly_of_reserved_encodings():
     for opcode in (0x4080, 0x8001, 0xA018, 0xA080 | 4, 0xE0E0):
         assert disassemble(opcode) == f".word 0x{opcode:04X}"
-
-
-def test_delay_on_exec_is_reported():
-    r = assemble("out exec, 16 [2]\nmov exec, x\nout x, 1 [2]")
-    assert r.ok and [d.line for d in r.warnings if "ignored" in d.message] == [1]

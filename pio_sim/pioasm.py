@@ -518,8 +518,6 @@ class _Assembler:
         dfield = (side_field << ss.delay_bits) | delay
 
         op, arg = self.encode_body(mnem, rest, line, st)
-        if delay and (op, arg >> 5) in ((3, _OUT_DESTS["exec"]), (5, _MOV_DESTS["exec"])):
-            self.warn(line, f"The delay on '{mnem} exec' is ignored; put it on the instruction that is executed")
         opcode = (op << 13) | (dfield << 8) | arg
         return Instruction(st.addr, opcode, line, st.text, delay, side_val)
 

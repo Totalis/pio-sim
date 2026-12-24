@@ -237,6 +237,11 @@ def write_pins(value: int, new: int, base: int, count: int) -> int:
     return (value & ~mask) | (rotate_left(new, base) & mask)
 
 
+def uses_gpio_number(opcode: int) -> bool:
+    """Whether it is a WAIT GPIO or JMP PIN, which read a pin without the input mapping."""
+    return opcode & 0xE060 == 0x2000 or opcode & 0xE0E0 == 0x00C0
+
+
 def merge_pins(latch: int, dirs: int, inputs: int) -> int:
     """Levels on the pins: outputs show the latch, inputs show the external level."""
     return ((latch & dirs) | (inputs & ~dirs)) & MASK32
@@ -298,16 +303,12 @@ class Session:
         self.trimmed = 0
         self.rx_log = []
         self.halted = None
-        self._exec_opcodes = self._build_exec_opcodes()
+        self._exec_opcodes = [self._bare(op) for op in self.program.opcodes]
 
-    def _build_exec_opcodes(self) -> List[int]:
-        return [self._without_side_set(op) for op in self.program.opcodes]
-
-    def _without_side_set(self, opcode: int) -> int:
-        """The opcode with its side-set bits cleared (the session applies side-set)."""
-        ss = self.program.side_set
-        mask = ((1 << ss.field_bits) - 1) << (8 + ss.delay_bits) if ss.field_bits else 0
-        return opcode & ~mask
+    @staticmethod
+    def _bare(opcode: int) -> int:
+        """The opcode without side-set and delay, which the session applies."""
+        return opcode & ~0x1F00
 
     # -- accessors --------------------------------------------------------- #
     @property
@@ -448,26 +449,26 @@ class Session:
         dirs = self.state.pin_directions
         return merge_pins(self.history[-1].latch, dirs, self.effective_inputs()), dirs
 
-    def observed_pins(self) -> int:
-        """Levels on the pins as the next instruction sees them.
+    def observed_pins(self, opcode: int = 0) -> int:
+        """Levels on the pins as an instruction that is executed next sees them.
 
-        With ``input_delay``, external levels are seen 2 cycles late and what the program wrote 4
-        cycles after writing it; bypassing a pin's synchronizer takes 2 cycles off both (sections
-        3.5.6.1 and 3.5.6.3 of the RP2040 datasheet)."""
+        With ``input_delay``, that is how the pins were 3 cycles ago: 2 for the synchronizer, which
+        can be bypassed, and 1 for the register after the input mapping. WAIT GPIO and JMP PIN do not
+        use the mapping, and were measured to see the pins 1 cycle sooner on an RP2040. A program sees
+        its own outputs 1 cycle later still, as the pins change in the cycle after it writes them."""
         c = self.config
         if not c.input_delay:
             return self.pin_view()[0]
-        seen = self._past_pins(4, 2)
+        mapped = 0 if uses_gpio_number(opcode) else 1
+        seen = self._past_pins(2 + mapped)
         if c.sync_bypass:
-            seen = (seen & ~c.sync_bypass) | (self._past_pins(2, 0) & c.sync_bypass)
+            seen = (seen & ~c.sync_bypass) | (self._past_pins(mapped) & c.sync_bypass)
         return seen
 
-    def _past_pins(self, output_delay: int, input_delay: int) -> int:
-        """Outputs as written up to ``output_delay`` cycles ago, inputs as they were ``input_delay``
-        cycles ago. Before the start, the pins are taken to have been as they were then."""
-        past = self.history[max(0, len(self.history) - output_delay)]  # [-1] has the last cycle's writes
-        inputs = self.effective_inputs(max(0, self.clock - input_delay))
-        return merge_pins(past.latch, past.state.pin_directions, inputs)
+    def _past_pins(self, cycles: int) -> int:
+        """The pins as they were some cycles ago, or at the start if that is less long ago."""
+        past = self.history[max(0, len(self.history) - 1 - cycles)]
+        return merge_pins(past.latch, past.state.pin_directions, self.effective_inputs(max(0, self.clock - cycles)))
 
     # -- editing the live state (paused) ----------------------------------- #
     def _replace_top(self, **changes):
@@ -561,9 +562,9 @@ class Session:
 
         state, tx_pos = self._prepare(top)
         if c.input_delay:
-            state = replace(state, pin_values=self.observed_pins())  # the real levels go back in below
+            state = replace(state, pin_values=self.observed_pins(ins.opcode))  # the real levels go back in below
         if supplied is not None:
-            state = replace(state, exec_opcode=self._without_side_set(supplied))
+            state = replace(state, exec_opcode=self._bare(supplied))
         # WAIT, IN and PUSH/PULL stall by leaving the PC alone, but one that wraps to itself would do
         # so on completing, too. So they run with no wrap in reach, and the wrap is applied below.
         waits = (ins.opcode >> 13) & 7 in (1, 2, 4)
@@ -607,9 +608,9 @@ class Session:
             after, latch = self._map_outputs(before, after, latch, ins.opcode)
         after, latch = self._apply_side_set(after, latch, ins.opcode)
         inputs = self.effective_inputs(before.clock)
-        # The library folds the delay into one step; split it back out so each delay cycle
-        # is visible on its own: the instruction occupies one cycle, the delay follows.
-        delay = max(0, after.clock - before.clock - 1)
+        # Each delay cycle is a step of its own, that follows the one of the instruction. This includes
+        # the delay of OUT EXEC and MOV EXEC: the datasheet says that it is ignored, but an RP2040 waits.
+        delay = 0 if stalled else (ins.opcode >> 8) & ((1 << prog.side_set.delay_bits) - 1)
         clock = before.clock + 1
         changes = {"clock": clock, "pin_values": merge_pins(latch, after.pin_directions, inputs)}
         if self.auto_drain and after.receive_fifo:

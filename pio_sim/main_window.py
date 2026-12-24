@@ -889,7 +889,7 @@ class MainWindow(QMainWindow):
     def _pin_hint(self, ins) -> Optional[str]:
         """What the next instruction would read from the pins, and whether that is out of date."""
         s = self.session
-        values = s.observed_pins()
+        values = s.observed_pins(ins.opcode)
         hint = self._pin_reading(ins, values)
         if hint and hint != self._pin_reading(ins, s.pin_view()[0]):
             hint += f" <span style='color:{T.AMBER}'>· the pins have changed since (input delay)</span>"
