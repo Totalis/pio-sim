@@ -91,6 +91,7 @@ _RANGES = {
     "start_pc": (0, 31),
 }
 _CONFIG_KEYS = {f.name for f in fields(SMConfig)}
+_OLD_KEYS = {"input_delay"}  # settings of earlier versions, accepted in files but without effect
 _DRIVE_KEY = re.compile(r"drive(\d+)")
 
 
@@ -118,7 +119,7 @@ def _set_key(setup: SimSetup, key: str, val: str) -> Optional[str]:
             else:
                 v = _to_int(val) & MASK32
             setattr(setup.config, key, v)
-        else:
+        elif key not in _OLD_KEYS:
             return f"@sim: unknown key '{key}'"
     except (ValueError, IndexError) as e:
         return f"@sim {key}={val}: {e}"

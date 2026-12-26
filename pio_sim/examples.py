@@ -103,9 +103,10 @@ example(
     "SPI master (loopback)",
     """
 ; @sim out_count=1 sideset_base=1 shift_osr_right=false shift_isr_right=false
-; @sim autopull=true pull_threshold=8 autopush=true push_threshold=8 tx=[0xA5000000, 0x3C000000]
-; SPI mode 0, MOSI = GPIO0 (OUT), SCK = GPIO1 (side-set). The emulator reads IN
-; from GPIO0, so MISO is effectively wired to MOSI: what you send comes back.
+; @sim autopull=true pull_threshold=8 autopush=true push_threshold=8 tx=[0xA5000000, 0x3C000000] sync_bypass=0x1
+; SPI mode 0, MOSI = GPIO0 (OUT), SCK = GPIO1 (side-set). IN reads from GPIO0 too,
+; so MISO is effectively wired to MOSI: what you send comes back. At this speed that
+; needs the input synchronizer of GPIO0 to be bypassed (try it without sync_bypass).
 .program spi_cpha0
 .side_set 1
     out pins, 1 side 0 [1]  ; present data while SCK is low (stalls here when idle)

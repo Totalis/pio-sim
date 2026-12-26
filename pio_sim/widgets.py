@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme as T
-from .engine import FIFO_DEPTH, SMConfig
+from .engine import SMConfig
 
 
 class Card(QFrame):
@@ -205,22 +205,23 @@ class FifoView(QWidget):
         super().__init__(parent)
         self.color = color
         self.items: List[int] = []
+        self.depth = 4
         self.setFixedHeight(34)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
-    def set_items(self, items):
+    def set_items(self, items, depth: int):
         items = list(items)
-        if items != self.items:
-            self.items = items
+        if (items, depth) != (self.items, self.depth):
+            self.items, self.depth = items, depth
             self.update()
 
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         gap = 6
-        w = (self.width() - gap * (FIFO_DEPTH - 1)) / FIFO_DEPTH
+        w = (self.width() - gap * (self.depth - 1)) / max(1, self.depth)
         p.setFont(T.mono(9.5))
-        for i in range(FIFO_DEPTH):
+        for i in range(self.depth):
             r = QRectF(i * (w + gap), 0, w, self.height() - 1)
             if i < len(self.items):
                 p.setPen(QPen(T.qc(self.color), 1.2))
@@ -507,24 +508,21 @@ class ConfigPanel(QWidget):
         lay.addWidget(pins)
 
         timing = Card("Input timing")
-        self.input_delay = QCheckBox("Delay inputs like the hardware")
-        self.input_delay.setToolTip(
-            "Programs see outside signals 3 cycles late, and their own outputs 4 cycles after writing them.\n"
-            "WAIT GPIO and JMP PIN see both 1 cycle sooner.\n"
-            "For a program that runs at the full system clock (clock divider 1)."
-        )
         self.sync_bypass = PinListEdit()
         self.sync_bypass.setPlaceholderText("none")
         self.sync_bypass.setToolTip(
             "Pins whose input synchronizer is bypassed, such as 0, 4-7 (INPUT_SYNC_BYPASS): 2 cycles less delay"
         )
         self.sync_bypass.setFixedWidth(150)
-        self.input_delay.toggled.connect(self.sync_bypass.setEnabled)
-        self.sync_bypass.setEnabled(False)
-        self.input_delay.toggled.connect(self._emit)
         self.sync_bypass.maskChanged.connect(self._emit)
-        timing.body.addWidget(self.input_delay)
-        timing.body.addLayout(row("Bypass on", dim_label("gpio"), self.sync_bypass))
+        timing.body.addLayout(row("Bypass sync on", dim_label("gpio"), self.sync_bypass))
+        note = dim_label(
+            "As on the hardware, programs see outside signals 3 cycles late, and their own outputs 4 cycles after "
+            "writing them. WAIT GPIO and JMP PIN see both 1 cycle sooner."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {T.FAINT}; font-size: 11px;")
+        timing.body.addWidget(note)
         lay.addWidget(timing)
 
         shift = Card("Shift registers")
@@ -579,7 +577,6 @@ class ConfigPanel(QWidget):
         self.side_base.setValue(c.sideset_base)
         self.jmp_pin.setValue(c.jmp_pin)
         self.outputs_init.setChecked(c.outputs_init)
-        self.input_delay.setChecked(c.input_delay)
         self.sync_bypass.setMask(c.sync_bypass)
         self.isr_dir.setCurrentIndex(0 if c.shift_isr_right else 1)
         self.osr_dir.setCurrentIndex(0 if c.shift_osr_right else 1)
@@ -600,7 +597,7 @@ class ConfigPanel(QWidget):
         c.set_base, c.set_count = self.set_base.value(), self.set_count.value()
         c.sideset_base, c.jmp_pin = self.side_base.value(), self.jmp_pin.value()
         c.outputs_init = self.outputs_init.isChecked()
-        c.input_delay, c.sync_bypass = self.input_delay.isChecked(), self.sync_bypass.mask()
+        c.sync_bypass = self.sync_bypass.mask()
         c.shift_isr_right = self.isr_dir.currentIndex() == 0
         c.shift_osr_right = self.osr_dir.currentIndex() == 0
         c.autopush, c.push_threshold = self.autopush.isChecked(), self.push_thr.value()

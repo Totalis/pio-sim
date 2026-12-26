@@ -36,7 +36,7 @@ class TraceModel(QAbstractTableModel):
     def sync(self):
         """Bring the model in line with the session's trace; returns True if rows were added."""
         s = self.get_session()
-        n = len(s.trace)
+        n = len(s.sm.trace)
         if s.trimmed != self._trim or n < self._rows:
             self.beginResetModel()
             self._rows, self._trim = n, s.trimmed
@@ -52,9 +52,9 @@ class TraceModel(QAbstractTableModel):
     def data(self, index, role=Qt.DisplayRole):
         s = self.get_session()
         r = index.row()
-        if r >= len(s.trace):
+        if r >= len(s.sm.trace):
             return None
-        e = s.trace[r]
+        e = s.sm.trace[r]
         c = index.column()
         if role == Qt.DisplayRole:
             if c == 0:
@@ -66,7 +66,7 @@ class TraceModel(QAbstractTableModel):
             if c == 3:
                 return e.pc
             if c == 4:
-                return s.entry_text(e)
+                return s.sm.entry_text(e)
             if c == 5:
                 return f"{e.x:#x}"
             if c == 6:

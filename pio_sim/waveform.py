@@ -71,7 +71,7 @@ class WaveCanvas(QWidget):
 
     def _scan_new(self):
         s = self.get_session()
-        tr = s.trace
+        tr = s.sm.trace
         if len(tr) < self._scanned:
             self._scanned = 0
             self._prev_pins = None
@@ -142,7 +142,7 @@ class WaveCanvas(QWidget):
     # -- data access --------------------------------------------------------------
     def _index_at(self, t: float) -> int:
         """Index of the trace entry covering time t (or -1)."""
-        tr = self.get_session().trace
+        tr = self.get_session().sm.trace
         i = bisect_right(tr, t, key=lambda e: e.clock) - 1
         return i
 
@@ -153,7 +153,7 @@ class WaveCanvas(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), T.qc(T.BG))
         s = self.get_session()
-        tr = s.trace
+        tr = s.sm.trace
         rows = self.rows()
         w, h = self.width(), self.height()
         self.row_h = min(MAX_ROW_H, max(ROW_H, (h - RULER_H - 4) / max(1, len(rows))))
@@ -223,11 +223,11 @@ class WaveCanvas(QWidget):
             cur = tr[min(max(hover_i, 0), len(tr) - 1)] if tr else None
             past = cur if hover_t is not None and 0 <= hover_i and hover_clock < s.clock else None
             if name == "PC":
-                val = f"{cur.pc if cur else s.state.program_counter}"
+                val = f"{cur.pc if cur else s.sm.state.program_counter}"
                 col = T.AMBER
             else:
                 n = int(name[4:])
-                is_out = ((past.dirs if past else s.state.pin_directions) >> n) & 1
+                is_out = ((past.dirs if past else s.sm.state.pin_directions) >> n) & 1
                 if past:
                     val = str((past.pins >> n) & 1)
                 elif is_out:
@@ -266,7 +266,7 @@ class WaveCanvas(QWidget):
         Each run is (is_output, end_clock, [(clock, level), ...]): the level at the start of the
         run and at every change within it. A past run depends only on the trace, never on what
         the pin is doing now."""
-        tr, runs = s.trace, []
+        tr, runs = s.sm.trace, []
         idx = range(i0, i1, stride)
         k = 0
         while k < len(idx):
@@ -318,7 +318,7 @@ class WaveCanvas(QWidget):
             p.drawLines(lines)
             y_prev = yy
         now = s.clock
-        if not (s.state.pin_directions >> pin) & 1 and now >= self.t0:
+        if not (s.sm.state.pin_directions >> pin) & 1 and now >= self.t0:
             y, xs = y_of(s.input_at(pin, now)), self.x_of(now)
             p.setPen(QPen(T.qc(T.BLUE, 210), 1.7, Qt.DashLine))
             p.drawLine(QPointF(xs, y), QPointF(xs + 36, y))

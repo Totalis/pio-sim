@@ -1,46 +1,37 @@
-"""Simulation session: a thin stateful layer over ``pioemu.emulate``.
+"""Simulation session: a ``pioemu.PioBlock`` plus what the window needs around it.
 
-``pioemu`` is a generator that runs a program from an initial ``State``.  The GUI
-needs to pause, single-step, step *backwards*, poke FIFOs and toggle input pins
-while the program is paused, so the session drives the library one instruction at
-a time (a fresh generator per step, seeded with the current immutable ``State``)
-and keeps a snapshot history.
+``pioemu`` emulates the hardware. A ``Session`` adds what is outside of that:
+  * the levels and signals applied to the pins from outside, as a timeline;
+  * a history, for stepping back;
+  * a halt with an explanation when a program runs into an address without an instruction.
 
-Things handled here rather than by the library:
-  * side-set (so ``.side_set N opt`` and ``pindirs`` work) -- the opcode handed to
-    the library has its side-set bits cleared and the session applies them;
-  * the OUT and SET pin mapping -- the library writes from GPIO0 up and the session moves the
-    result to the mapped pins, as released versions neither wrap past GPIO31 nor map MOV PINS;
-  * external pin drivers (static levels and square-wave clocks);
-  * the output latch: what OUT/SET/MOV/side-set last wrote to each pin, kept apart from the
-    level on the pin so that it survives while the pin is an input (open-drain buses);
-  * a TX feed queue / RX drain log;
-  * detection of instructions the library does not implement (IRQ, ...), which
-    halt the simulation with an explanation instead of silently misbehaving.
+Each ``Machine`` is one state machine of the block, with its own program settings, TX feed queue,
+RX log and trace.
 """
 
 from __future__ import annotations
 
-import inspect
 from bisect import bisect_right
 from collections import deque
-from dataclasses import dataclass, field, replace
-from typing import Deque, Dict, List, NamedTuple, Optional, Tuple
+from dataclasses import dataclass, replace
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
-import pioemu
+from pioemu import (
+    Activity,
+    BlockCycle,
+    BlockState,
+    EmulationError,
+    PioBlock,
+    ShiftRegister,
+    State,
+    StateMachineConfig,
+)
 
 from .pioasm import Instruction, Program, disassemble
 
-MAX_HISTORY = 200_000
-FIFO_DEPTH = 4
+MAX_TRACE = 200_000  # cycles kept for the waveform and the trace
+MAX_HISTORY = 100_000  # cycles that can be stepped back; each takes over 1 KB
 MASK32 = 0xFFFFFFFF
-
-# Released versions of pioemu have no in_base setting or EXEC, and execute MOV :: as a plain MOV.
-HAS_IN_BASE = "in_base" in inspect.signature(pioemu.emulate).parameters
-HAS_EXEC = "exec_opcode" in pioemu.State.__dataclass_fields__
-HAS_BIT_REVERSE = next(
-    pioemu.emulate([0xA032], stop_when=lambda *_: False, initial_state=pioemu.State(y_register=1))  # mov x, ::y
-)[1].x_register == 0x80000000
 
 
 @dataclass
@@ -54,8 +45,7 @@ class SMConfig:
     set_count: int = 1
     sideset_base: int = 0
     jmp_pin: int = 0
-    input_delay: bool = False  # programs see the pins as late as they do on the hardware
-    sync_bypass: int = 0  # with input_delay: mask of the pins whose input synchronizer is bypassed
+    sync_bypass: int = 0  # mask of the pins whose input synchronizer is bypassed
     shift_isr_right: bool = True
     shift_osr_right: bool = True
     autopush: bool = False
@@ -146,17 +136,11 @@ class Pattern:
         return out
 
 
-Driver = "Wave | Pattern"
-
-
 class Snapshot(NamedTuple):
-    state: pioemu.State
-    tx_pos: int  # how many words of the TX feed queue have been consumed
-    rx_len: int  # length of rx_log at this point
-    delay_left: int = 0  # delay cycles still to run for the instruction just executed
-    delay_total: int = 0
-    latch: int = 0  # output value last written to each pin, whatever its direction
-    pc: int = 0  # address of the program instruction that was last executed or used EXEC
+    """The moment before a clock cycle."""
+
+    block: BlockState
+    tx_pos: Tuple[int, ...]  # of each state machine
 
 
 class TraceEntry(NamedTuple):
@@ -173,82 +157,255 @@ class TraceEntry(NamedTuple):
     exec_opcode: Optional[int] = None  # set if it ran an instruction supplied by EXEC at ``pc``
 
 
-# --------------------------------------------------------------------------- #
-# Opcode classification
-# --------------------------------------------------------------------------- #
-
-KINDS = ["jmp", "wait", "in", "out", "push/pull", "mov", "irq", "set"]
-
-
-def kind_of(opcode: int) -> str:
-    return KINDS[(opcode >> 13) & 7]
-
-
-def unsupported_reason(opcode: int) -> Optional[str]:
-    """Why ``pioemu`` cannot execute this opcode correctly (None if it can)."""
-    major = (opcode >> 13) & 7
-    low = opcode & 0xFF
-    if major == 6:
-        return "IRQ instructions are not supported by the emulator"
-    if major == 1:
-        src = (low >> 5) & 3
-        if src == 2:
-            return "WAIT IRQ is not supported by the emulator"
-        if src == 3:
-            return "WAIT JMPPIN is not supported by the emulator"
-    if major == 2 and ((low >> 5) & 7) in (4, 5):
-        return "Reserved IN source"
-    if major == 3 and ((low >> 5) & 7) == 7 and not HAS_EXEC:
-        return "OUT EXEC is not supported by this version of pioemu"
-    if major == 5:
-        dest, op, src = (low >> 5) & 7, (low >> 3) & 3, low & 7
-        if op == 2 and not HAS_BIT_REVERSE:
-            return "MOV with bit-reverse (::) is not supported by this version of pioemu"
-        if op == 3:
-            return "Reserved MOV operation"
-        if dest == 3:
-            return "MOV to PINDIRS is not supported by the emulator"
-        if dest == 4 and not HAS_EXEC:
-            return "MOV to EXEC is not supported by this version of pioemu"
-        if src in (4, 5):
-            return "MOV from STATUS is not supported by the emulator"
-    if major == 7 and ((low >> 5) & 7) in (3, 5, 6, 7):
-        return "Invalid SET destination"
-    return None
-
-
 def rotate_right(value: int, count: int) -> int:
     """The 32 pins as IN, MOV and WAIT PIN see them with an IN base of ``count``."""
     return ((value >> count) | (value << (32 - count))) & MASK32
 
 
-def rotate_left(value: int, count: int) -> int:
-    return rotate_right(value & MASK32, 32 - count)
-
-
 def pin_mask(base: int, count: int) -> int:
     """``count`` pins from ``base`` up, wrapping past GPIO31."""
-    return rotate_left((1 << count) - 1, base)
+    return rotate_right((1 << count) - 1, 32 - base)
 
 
-def write_pins(value: int, new: int, base: int, count: int) -> int:
-    """``value`` with the low ``count`` bits of ``new`` written to the pins from ``base`` up."""
-    mask = pin_mask(base, count)
-    return (value & ~mask) | (rotate_left(new, base) & mask)
+# --------------------------------------------------------------------------- #
+# State machine
+# --------------------------------------------------------------------------- #
 
 
-def uses_gpio_number(opcode: int) -> bool:
-    """Whether it is a WAIT GPIO or JMP PIN, which read a pin without the input mapping."""
-    return opcode & 0xE060 == 0x2000 or opcode & 0xE0E0 == 0x00C0
+class Machine:
+    """One state machine of the session's PIO block."""
 
+    def __init__(self, session: "Session", number: int, program: Program, config: SMConfig):
+        self.session = session
+        self.number = number
+        self.program = program
+        self.config = config  # takes effect at the next reset of the session
+        self.tx_queue: List[int] = []
+        self.auto_feed = True
+        self.auto_drain = True
+        self._clear_run()
 
-def merge_pins(latch: int, dirs: int, inputs: int) -> int:
-    """Levels on the pins: outputs show the latch, inputs show the external level."""
-    return ((latch & dirs) | (inputs & ~dirs)) & MASK32
+    def _clear_run(self):
+        self.tx_pos = 0  # how many words of the TX feed queue have been consumed
+        self.rx_log: List[Tuple[int, int]] = []  # (clock, value)
+        self.trace: List[TraceEntry] = []
 
+    # -- what the block needs to know --------------------------------------- #
+    def _block_config(self) -> StateMachineConfig:
+        c, p, ss = self.config, self.program, self.program.side_set
+        return StateMachineConfig(
+            auto_pull=c.autopull,
+            auto_push=c.autopush,
+            pull_threshold=c.pull_threshold,
+            push_threshold=c.push_threshold,
+            shift_isr_right=c.shift_isr_right,
+            shift_osr_right=c.shift_osr_right,
+            in_base=c.in_base,
+            out_base=c.out_base,
+            out_count=c.out_count,
+            set_base=c.set_base,
+            set_count=c.set_count,
+            side_set_base=c.sideset_base,
+            side_set_count=ss.count,
+            side_set_opt=ss.optional,
+            side_set_pindirs=ss.pindirs,
+            jmp_pin=c.jmp_pin,
+            wrap_target=p.wrap_target,
+            wrap_top=p.wrap_top,
+        )
 
-def _never(_opcode: int, _state: pioemu.State) -> bool:
-    return False
+    def _initial_state(self) -> State:
+        c = self.config
+        osr = {"output_shift_register": ShiftRegister(c.init_osr & MASK32, 0)} if c.init_osr else {}
+        return State(
+            program_counter=c.start_pc,
+            x_register=c.init_x & MASK32,
+            y_register=c.init_y & MASK32,
+            input_shift_register=ShiftRegister(c.init_isr & MASK32, 0),
+            **osr,
+        )
+
+    def output_pins(self) -> int:
+        """The pins mapped to OUT, SET and side-set."""
+        c = self.config
+        return (
+            pin_mask(c.out_base, c.out_count)
+            | pin_mask(c.set_base, c.set_count)
+            | pin_mask(c.sideset_base, self.program.side_set.count)
+        )
+
+    # -- accessors ----------------------------------------------------------- #
+    @property
+    def state(self) -> State:
+        return self.session.block.state.state_machines[self.number]
+
+    @property
+    def previous_state(self) -> State:
+        """The state one cycle ago, or the current one at the start."""
+        history = self.session.history
+        return history[-1].block.state_machines[self.number] if history else self.state
+
+    @property
+    def tx_depth(self) -> int:
+        return self.session.block.state.configs[self.number].transmit_fifo_depth
+
+    @property
+    def rx_depth(self) -> int:
+        return self.session.block.state.configs[self.number].receive_fifo_depth
+
+    @property
+    def exec_opcode(self) -> Optional[int]:
+        """The instruction supplied by OUT EXEC or MOV EXEC that runs next, if any."""
+        return self.state.exec_opcode
+
+    @property
+    def delay_left(self) -> int:
+        """Delay cycles still to run for the instruction just executed."""
+        return self.state.delay_cycles
+
+    @property
+    def delay_total(self) -> int:
+        return self.trace[-1].delay_total if self.trace else 0
+
+    def _instruction(self, pc: int, supplied: Optional[int]) -> Optional[Instruction]:
+        """The instruction at ``pc``, or the one that it supplied through EXEC."""
+        if not 0 <= pc < len(self.program):
+            return None
+        own = self.program.instructions[pc]
+        if supplied is None:
+            return own
+        return Instruction(pc, supplied, own.line, disassemble(supplied, self.program.side_set))
+
+    def _last_instruction(self) -> Optional[Instruction]:
+        return self._instruction(self.trace[-1].pc, self.trace[-1].exec_opcode) if self.trace else None
+
+    def current_instruction(self) -> Optional[Instruction]:
+        """The next instruction to execute, or the IRQ WAIT that has yet to end."""
+        st = self.state
+        if st.irq_wait_opcode is not None:
+            return self._last_instruction()
+        if st.exec_opcode is not None:
+            return self._instruction(self.trace[-1].pc, st.exec_opcode)
+        return self._instruction(st.program_counter, None)
+
+    def active_instruction(self) -> Optional[Instruction]:
+        """The instruction occupying the machine: the one whose delay is running, otherwise
+        the next one to execute (PC)."""
+        return self._last_instruction() if self.delay_left else self.current_instruction()
+
+    def entry_text(self, e: TraceEntry) -> str:
+        """The instruction a trace entry belongs to."""
+        ins = self._instruction(e.pc, e.exec_opcode)
+        if ins is None:
+            return "?"
+        return ins.text if e.exec_opcode is None else "exec: " + ins.text
+
+    def reaches(self, addrs) -> bool:
+        """Whether the next cycle executes the instruction at one of these addresses."""
+        st = self.state
+        busy = st.delay_cycles or st.exec_opcode is not None or st.irq_wait_opcode is not None
+        return not busy and st.program_counter in addrs
+
+    def visible_pins(self, opcode: int) -> int:
+        """Levels on the pins as this instruction would see them if it was executed next."""
+        return self.session.block.get_visible_pins(opcode)
+
+    # -- editing the live state (paused) -------------------------------------- #
+    def _modify(self, **changes):
+        block = self.session.block
+        states = {**block.state.state_machines, self.number: replace(self.state, **changes)}
+        block.state = replace(block.state, state_machines=states)
+
+    def push_tx(self, value: int) -> bool:
+        """False if the TX FIFO is full."""
+        return self.session.block.put(self.number, value)
+
+    def clear_tx(self):
+        self._modify(transmit_fifo=deque())
+
+    def pop_rx(self) -> Optional[int]:
+        value = self.session.block.get(self.number)
+        if value is not None:
+            self.rx_log.append((self.session.clock, value))
+        return value
+
+    def set_register(self, name: str, value: int):
+        value &= MASK32
+        if name in ("x", "y"):
+            self._modify(**{f"{name}_register": value})
+        else:
+            field = {"isr": "input_shift_register", "osr": "output_shift_register"}[name]
+            self._modify(**{field: ShiftRegister(value, getattr(self.state, field).counter)})
+
+    # -- stepping -------------------------------------------------------------- #
+    def _feed(self):
+        """Move words from the feed queue to the TX FIFO, as far as they fit."""
+        if self.auto_feed:
+            while self.tx_pos < len(self.tx_queue) and self.push_tx(self.tx_queue[self.tx_pos]):
+                self.tx_pos += 1
+
+    def _record(self, cycle: BlockCycle):
+        """Add what the state machine did during a cycle to the trace, and log what it sent."""
+        done = cycle.state_machines[self.number]
+        before, after = cycle.before.state_machines[self.number], cycle.after.state_machines[self.number]
+        last = self.trace[-1] if self.trace else None
+        delay, delay_total = 0, after.delay_cycles
+        if done.activity is Activity.DELAY:
+            pc, supplied, delay_total = last.pc, last.exec_opcode, last.delay_total
+            delay = delay_total - after.delay_cycles
+        elif done.activity is Activity.IRQ_WAIT:
+            pc, supplied = last.pc, last.exec_opcode
+        else:
+            supplied = before.exec_opcode
+            pc = last.pc if done.address is None else done.address
+        self.trace.append(
+            TraceEntry(
+                clock=cycle.before.clock,
+                cycles=1,
+                pc=pc,
+                pins=after.pin_values,
+                dirs=after.pin_directions,
+                x=after.x_register,
+                y=after.y_register,
+                stalled=done.activity in (Activity.STALLED, Activity.IRQ_WAIT),
+                delay=delay,
+                delay_total=delay_total,
+                exec_opcode=supplied,
+            )
+        )
+        if self.auto_drain:
+            while self.state.receive_fifo:
+                self.pop_rx()
+
+    def _undo(self):
+        """Go back a cycle, with the state of the block already restored."""
+        if self.trace:
+            self.trace.pop()
+        while self.rx_log and self.rx_log[-1][0] > self.session.clock:
+            self.rx_log.pop()
+
+    # -- diagnostics against the config ------------------------------------- #
+    def config_warnings(self) -> List[Tuple[int, str]]:
+        """(source line, message) for program/config mismatches."""
+        c = self.config
+        out: List[Tuple[int, str]] = []
+        for ins in self.program.instructions:
+            op, low = ins.opcode, ins.opcode & 0xFF
+            major = (op >> 13) & 7
+            dest = (low >> 5) & 7
+            if major == 3 and dest == 0:
+                bits = low & 0x1F or 32
+                if bits > c.out_count:
+                    out.append((ins.line, f"OUT PINS writes {bits} bit(s) but OUT pin count is {c.out_count}"))
+            if major == 3 and dest == 4:
+                bits = low & 0x1F or 32
+                if bits > c.out_count:
+                    out.append((ins.line, f"OUT PINDIRS writes {bits} bit(s) but OUT pin count is {c.out_count}"))
+            if major == 7 and dest in (0, 4):
+                val = low & 0x1F
+                if val >> c.set_count:
+                    out.append((ins.line, f"SET value {val} needs more than the {c.set_count} SET pin(s)"))
+        return out
 
 
 # --------------------------------------------------------------------------- #
@@ -258,98 +415,48 @@ def _never(_opcode: int, _state: pioemu.State) -> bool:
 
 class Session:
     def __init__(self, program: Program, config: Optional[SMConfig] = None):
-        self.program = program
-        self.config = config or SMConfig()
+        self.machines = [Machine(self, 0, program, config or SMConfig())]
         # External input timeline: pin -> [(clock, level 0/1 | Wave | Pattern)], ascending.
         # A change made at clock t applies from t onward, so it is visible immediately
         # (paused or running) and is undone by stepping back past t.
         self._in_events: Dict[int, List[Tuple[int, object]]] = {}
-        self.tx_queue: List[int] = []
-        self.auto_feed = True
-        self.auto_drain = True
-        self.rx_log: List[Tuple[int, int]] = []  # (clock, value)
-        self.halted: Optional[str] = None
-        self.history: List[Snapshot] = []
-        self.trace: List[TraceEntry] = []
-        self.trimmed = 0  # number of trace entries dropped from the front
         self.reset()
 
     # -- lifecycle --------------------------------------------------------- #
     def set_program(self, program: Program):
-        self.program = program
+        self.sm.program = program
         self.reset()
 
     def reset(self):
-        c = self.config
-        dirs = 0
-        if c.outputs_init:
-            dirs = (
-                pin_mask(c.out_base, c.out_count)
-                | pin_mask(c.set_base, c.set_count)
-                | (pin_mask(c.sideset_base, self.program.side_set.count))
-            )
-        state = pioemu.State(
-            program_counter=c.start_pc,
-            pin_directions=dirs,
-            x_register=c.init_x & MASK32,
-            y_register=c.init_y & MASK32,
-            input_shift_register=pioemu.ShiftRegister(c.init_isr & MASK32, 0),
-        )
-        if c.init_osr:
-            state = replace(state, output_shift_register=pioemu.ShiftRegister(c.init_osr & MASK32, 0))
         self._rebase_inputs()
-        self.history = [Snapshot(state, 0, 0)]
-        self.trace = []
-        self.trimmed = 0
-        self.rx_log = []
-        self.halted = None
-        self._exec_opcodes = [self._bare(op) for op in self.program.opcodes]
-
-    @staticmethod
-    def _bare(opcode: int) -> int:
-        """The opcode without side-set and delay, which the session applies."""
-        return opcode & ~0x1F00
+        self.halted: Optional[str] = None
+        self.history: List[Snapshot] = []
+        self.trimmed = 0  # number of trace entries dropped from the front
+        directions = 0
+        for m in self.machines:
+            m._clear_run()
+            if m.config.outputs_init:
+                directions |= m.output_pins()
+        self.block = PioBlock(
+            self.sm.program.opcodes or [0],  # step() does not run an empty program
+            {m.number: m._block_config() for m in self.machines},
+            initial_state=BlockState(
+                input_values=self.effective_inputs(0),
+                pin_directions=directions,
+                state_machines={m.number: m._initial_state() for m in self.machines},
+            ),
+            input_sync_bypass=self.sm.config.sync_bypass,
+        )
 
     # -- accessors --------------------------------------------------------- #
     @property
-    def state(self) -> pioemu.State:
-        return self.history[-1].state
+    def sm(self) -> Machine:
+        """The state machine that the window shows."""
+        return self.machines[0]
 
     @property
     def clock(self) -> int:
-        return self.state.clock
-
-    @property
-    def tx_pos(self) -> int:
-        return self.history[-1].tx_pos
-
-    @property
-    def exec_opcode(self) -> Optional[int]:
-        """The instruction supplied by OUT EXEC or MOV EXEC that runs next, if any."""
-        return getattr(self.state, "exec_opcode", None)
-
-    def _supplied_instruction(self, opcode: int, pc: int) -> Instruction:
-        """An instruction supplied by the EXEC at ``pc``, whose place in the source it takes."""
-        line = self.program.instructions[pc].line
-        return Instruction(pc, opcode, line, disassemble(opcode, self.program.side_set))
-
-    def entry_text(self, e: TraceEntry) -> str:
-        """The instruction a trace entry belongs to."""
-        if e.exec_opcode is not None:
-            return "exec: " + disassemble(e.exec_opcode, self.program.side_set)
-        return self.program.instructions[e.pc].text if e.pc < len(self.program) else "?"
-
-    def reaches(self, addrs) -> bool:
-        """Whether the next instruction comes from one of these addresses."""
-        return self.exec_opcode is None and self.state.program_counter in addrs
-
-    def current_instruction(self):
-        if self.exec_opcode is not None:
-            return self._supplied_instruction(self.exec_opcode, self.history[-1].pc)
-        pc = self.state.program_counter
-        if 0 <= pc < len(self.program.instructions):
-            return self.program.instructions[pc]
-        return None
+        return self.block.state.clock
 
     # -- external inputs -------------------------------------------------- #
     def _latest(self, pin: int):
@@ -376,6 +483,7 @@ class Session:
                 self._in_events[pin] = [(0, 1)]
         for pin, drv in drivers.items():
             self._in_events[pin] = [(0, drv)]
+        self._apply_inputs()
 
     def _add_event(self, pin: int, value):
         t = self.clock
@@ -386,6 +494,7 @@ class Session:
             ev[-1] = (t, value)
         else:
             ev.append((t, value))
+        self._apply_inputs()
 
     def set_input(self, pin: int, level: int):
         self._add_event(pin, 1 if level else 0)
@@ -437,7 +546,7 @@ class Session:
 
     def effective_inputs(self, clock: Optional[int] = None) -> int:
         """External levels on all pins at ``clock`` (default: now)."""
-        clock = self.state.clock if clock is None else clock
+        clock = self.clock if clock is None else clock
         v = 0
         for pin in self._in_events:
             if self.input_at(pin, clock):
@@ -445,311 +554,70 @@ class Session:
         return v & MASK32
 
     def pin_view(self) -> Tuple[int, int]:
-        """(values, directions) as the pins would read right now."""
-        dirs = self.state.pin_directions
-        return merge_pins(self.history[-1].latch, dirs, self.effective_inputs()), dirs
+        """(values, directions) as they are on the pins right now."""
+        st = self.block.state
+        return st.pin_values, st.pin_directions
 
-    def observed_pins(self, opcode: int = 0) -> int:
-        """Levels on the pins as an instruction that is executed next sees them.
-
-        With ``input_delay``, that is how the pins were 3 cycles ago: 2 for the synchronizer, which
-        can be bypassed, and 1 for the register after the input mapping. WAIT GPIO and JMP PIN do not
-        use the mapping, and were measured to see the pins 1 cycle sooner on an RP2040. A program sees
-        its own outputs 1 cycle later still, as the pins change in the cycle after it writes them."""
-        c = self.config
-        if not c.input_delay:
-            return self.pin_view()[0]
-        mapped = 0 if uses_gpio_number(opcode) else 1
-        seen = self._past_pins(2 + mapped)
-        if c.sync_bypass:
-            seen = (seen & ~c.sync_bypass) | (self._past_pins(mapped) & c.sync_bypass)
-        return seen
-
-    def _past_pins(self, cycles: int) -> int:
-        """The pins as they were some cycles ago, or at the start if that is less long ago."""
-        past = self.history[max(0, len(self.history) - 1 - cycles)]
-        return merge_pins(past.latch, past.state.pin_directions, self.effective_inputs(max(0, self.clock - cycles)))
-
-    # -- editing the live state (paused) ----------------------------------- #
-    def _replace_top(self, **changes):
-        top = self.history[-1]
-        self.history[-1] = top._replace(**{k: v for k, v in changes.items() if k in top._fields})
-
-    def _modify_state(self, **changes):
-        self._replace_top(state=replace(self.state, **changes))
-
-    def push_tx(self, value: int) -> bool:
-        s = self.state
-        if len(s.transmit_fifo) >= FIFO_DEPTH:
-            return False
-        self._modify_state(transmit_fifo=deque([*s.transmit_fifo, value & MASK32]))
-        return True
-
-    def clear_tx(self):
-        self._modify_state(transmit_fifo=deque())
-
-    def pop_rx(self) -> Optional[int]:
-        s = self.state
-        if not s.receive_fifo:
-            return None
-        fifo = deque(s.receive_fifo)
-        v = fifo.popleft()
-        self._modify_state(receive_fifo=fifo)
-        self.rx_log.append((s.clock, v))
-        self._replace_top(rx_len=len(self.rx_log))
-        return v
-
-    def clear_rx(self):
-        self._modify_state(receive_fifo=deque())
-
-    def set_register(self, name: str, value: int):
-        value &= MASK32
-        if name == "x":
-            self._modify_state(x_register=value)
-        elif name == "y":
-            self._modify_state(y_register=value)
-        elif name == "isr":
-            cur = self.state.input_shift_register
-            self._modify_state(input_shift_register=pioemu.ShiftRegister(value, cur.counter))
-        elif name == "osr":
-            cur = self.state.output_shift_register
-            self._modify_state(output_shift_register=pioemu.ShiftRegister(value, cur.counter))
+    def _apply_inputs(self):
+        """Put the external levels on the pins of the block. At clock 0 they have always been there."""
+        st, levels = self.block.state, self.effective_inputs()
+        if st.clock == 0:
+            self.block.state = replace(st, input_values=levels, pin_history=())
+        elif levels != st.input_values:
+            self.block.set_inputs(levels)
 
     # -- stepping ----------------------------------------------------------- #
-    def _prepare(self, top: Snapshot) -> Tuple[pioemu.State, int]:
-        """Feed TX queue and apply external pin levels before an instruction."""
-        state, tx_pos = top.state, top.tx_pos
-        if self.auto_feed and tx_pos < len(self.tx_queue) and len(state.transmit_fifo) < FIFO_DEPTH:
-            fifo = deque(state.transmit_fifo)
-            while tx_pos < len(self.tx_queue) and len(fifo) < FIFO_DEPTH:
-                fifo.append(self.tx_queue[tx_pos] & MASK32)
-                tx_pos += 1
-            state = replace(state, transmit_fifo=fifo)
-        values = merge_pins(top.latch, state.pin_directions, self.effective_inputs(state.clock))
-        if values != state.pin_values:
-            state = replace(state, pin_values=values)
-        return state, tx_pos
-
-    def _osr_empty(self, state: pioemu.State) -> bool:
-        return state.output_shift_register.counter >= self.config.pull_threshold
-
-    def _halt(self, reason: str) -> bool:
-        self.halted = reason
-        return False
-
     def step(self) -> bool:
         """Advance exactly one clock cycle: execute an instruction, spend a stall cycle,
         or spend one of an instruction's delay cycles. False if halted."""
         if self.halted:
             return False
-        prog = self.program
-        top = self.history[-1]
-        if top.delay_left > 0:
-            return self._step_delay(top)
-        ins = self.current_instruction()
-        if ins is None:
-            return self._halt(f"PC {top.state.program_counter} is outside the program (0..{len(prog) - 1})")
-        pc = ins.addr
-        supplied = self.exec_opcode  # by EXEC; runs without moving the PC
-        where = f"instruction {pc}: {ins.text}" if supplied is None else f"supplied by instruction {pc}: {ins.text}"
-        reason = unsupported_reason(ins.opcode)
-        if reason:
-            return self._halt(f"{reason} ({where})")
-
-        c = self.config
-        if c.in_base and not HAS_IN_BASE:
-            return self._halt("IN base is not supported by this version of pioemu")
-
-        state, tx_pos = self._prepare(top)
-        if c.input_delay:
-            state = replace(state, pin_values=self.observed_pins(ins.opcode))  # the real levels go back in below
-        if supplied is not None:
-            state = replace(state, exec_opcode=self._bare(supplied))
-        # WAIT, IN and PUSH/PULL stall by leaving the PC alone, but one that wraps to itself would do
-        # so on completing, too. So they run with no wrap in reach, and the wrap is applied below.
-        waits = (ins.opcode >> 13) & 7 in (1, 2, 4)
-        gen = pioemu.emulate(
-            self._exec_opcodes,
-            stop_when=_never,
-            initial_state=state,
-            auto_push=c.autopush,
-            auto_pull=c.autopull,
-            push_threshold=c.push_threshold,
-            pull_threshold=c.pull_threshold,
-            shift_isr_right=c.shift_isr_right,
-            shift_osr_right=c.shift_osr_right,
-            out_base=0,  # _map_outputs applies the pin mapping
-            out_count=32,
-            set_base=0,
-            set_count=5,
-            jmp_pin=c.jmp_pin,
-            **({"in_base": c.in_base} if HAS_IN_BASE else {}),
-            wrap_target=prog.wrap_target,
-            wrap_top=len(prog) if waits else prog.wrap_top,
-        )
+        if not self.sm.program:
+            self.halted = "There is no program to run"
+            return False
+        now = Snapshot(self.block.state, tuple(m.tx_pos for m in self.machines))
+        for m in self.machines:
+            m._feed()
         try:
-            before, after = next(gen)
-        except StopIteration:
-            return self._halt(f"Emulator cannot execute this ({where})")
-        except IndexError:
-            return self._halt("PC ran past the end of the program")
-
-        if waits:
-            stalled = after.program_counter == pc if supplied is None else after.exec_opcode is not None
-            if not stalled and supplied is None and pc == prog.wrap_top:
-                after = replace(after, program_counter=prog.wrap_target)
-        else:  # only an OUT waiting for autopull can still stall
-            stalled = kind_of(ins.opcode) == "out" and c.autopull and self._osr_empty(before)
-        if stalled and supplied is not None:
-            after = replace(after, exec_opcode=supplied)  # with its side-set
-
-        latch = top.latch
-        if not stalled:
-            after, latch = self._map_outputs(before, after, latch, ins.opcode)
-        after, latch = self._apply_side_set(after, latch, ins.opcode)
-        inputs = self.effective_inputs(before.clock)
-        # Each delay cycle is a step of its own, that follows the one of the instruction. This includes
-        # the delay of OUT EXEC and MOV EXEC: the datasheet says that it is ignored, but an RP2040 waits.
-        delay = 0 if stalled else (ins.opcode >> 8) & ((1 << prog.side_set.delay_bits) - 1)
-        clock = before.clock + 1
-        changes = {"clock": clock, "pin_values": merge_pins(latch, after.pin_directions, inputs)}
-        if self.auto_drain and after.receive_fifo:
-            self.rx_log.extend((clock, v) for v in after.receive_fifo)
-            changes["receive_fifo"] = deque()
-        rx_len = len(self.rx_log)
-        after = replace(after, **changes)
-
-        self.trace.append(
-            TraceEntry(
-                clock=before.clock,
-                cycles=1,
-                pc=pc,
-                pins=after.pin_values,
-                dirs=after.pin_directions,
-                x=after.x_register,
-                y=after.y_register,
-                stalled=stalled,
-                delay=0,
-                delay_total=delay,
-                exec_opcode=supplied,
-            )
-        )
-        self.history.append(Snapshot(after, tx_pos, rx_len, delay, delay, latch, pc))
-        self._trim_history()
+            cycle = self.block.step()
+        except EmulationError:
+            self._restore(now)
+            pc, n = self.sm.state.program_counter, len(self.sm.program)
+            self.halted = f"PC {pc} is outside the program (0..{n - 1})"
+            return False
+        self.history.append(now)
+        for m in self.machines:
+            m._record(cycle)
+        self._apply_inputs()
+        self._trim()
         return True
 
-    def _step_delay(self, top: Snapshot) -> bool:
-        """One idle cycle of the previous instruction's [delay]."""
-        st, tx_pos = self._prepare(top)  # inputs as they are during this cycle
-        if self.config.autopull and self._osr_empty(st) and st.transmit_fifo:  # refills on any cycle
-            fifo = deque(st.transmit_fifo)
-            osr = pioemu.ShiftRegister(fifo.popleft(), 0)
-            st = replace(st, transmit_fifo=fifo, output_shift_register=osr)
-        k = top.delay_total - top.delay_left + 1
-        self.trace.append(
-            TraceEntry(
-                clock=st.clock,
-                cycles=1,
-                pc=top.pc,
-                pins=st.pin_values,
-                dirs=st.pin_directions,
-                x=st.x_register,
-                y=st.y_register,
-                stalled=False,
-                delay=k,
-                delay_total=top.delay_total,
-                exec_opcode=self.trace[-1].exec_opcode if self.trace else None,
-            )
-        )
-        self.history.append(
-            Snapshot(
-                replace(st, clock=st.clock + 1),
-                tx_pos,
-                top.rx_len,
-                top.delay_left - 1,
-                top.delay_total,
-                top.latch,
-                top.pc,
-            )
-        )
-        self._trim_history()
-        return True
+    def _restore(self, snapshot: Snapshot):
+        self.block.state = snapshot.block
+        for m, tx_pos in zip(self.machines, snapshot.tx_pos):
+            m.tx_pos = tx_pos
 
-    @property
-    def delay_left(self) -> int:
-        return self.history[-1].delay_left
-
-    @property
-    def delay_total(self) -> int:
-        return self.history[-1].delay_total
-
-    def active_instruction(self):
-        """The instruction occupying the machine: the one whose delay is running, otherwise
-        the next one to execute (PC)."""
-        if self.delay_left and self.trace:
-            pc, opcode = self.trace[-1].pc, self.trace[-1].exec_opcode
-            if opcode is not None:
-                return self._supplied_instruction(opcode, pc)
-            if 0 <= pc < len(self.program.instructions):
-                return self.program.instructions[pc]
-        return self.current_instruction()
-
-    def _trim_history(self):
+    def _trim(self):
         if len(self.history) > MAX_HISTORY:
-            drop = MAX_HISTORY // 4
-            del self.history[:drop]
-            del self.trace[:drop]
+            del self.history[: MAX_HISTORY // 4]
+        if len(self.sm.trace) > MAX_TRACE:
+            drop = MAX_TRACE // 4
+            for m in self.machines:
+                del m.trace[:drop]
             self.trimmed += drop
 
-    def _map_outputs(
-        self, before: pioemu.State, after: pioemu.State, latch: int, opcode: int
-    ) -> Tuple[pioemu.State, int]:
-        """Move what OUT, MOV or SET wrote from GPIO0 up to the mapped pins; returns (state, latch).
-
-        ``pioemu`` has a single pin_values word, so its result mixes written and sampled bits;
-        only the bits this instruction actually writes are taken from it."""
-        major, dest, c = (opcode >> 13) & 7, (opcode >> 5) & 7, self.config
-        if major in (3, 5):  # OUT, MOV
-            base, count = c.out_base, c.out_count
-        elif major == 7:  # SET
-            base, count = c.set_base, c.set_count
-        else:
-            return after, latch
-        if dest == 0:  # PINS
-            latch = write_pins(latch, after.pin_values, base, count)
-        elif dest == 4 and major != 5:  # PINDIRS
-            dirs = write_pins(before.pin_directions, after.pin_directions, base, count)
-            after = replace(after, pin_directions=dirs)
-        return after, latch
-
-    def _apply_side_set(self, state: pioemu.State, latch: int, opcode: int) -> Tuple[pioemu.State, int]:
-        """Apply side-set to the pin directions or the output latch; returns (state, latch)."""
-        ss = self.program.side_set
-        if not ss.count:
-            return state, latch
-        fld = (opcode >> (8 + ss.delay_bits)) & ((1 << ss.field_bits) - 1)
-        if ss.optional:
-            if not (fld >> ss.count) & 1:
-                return state, latch
-            fld &= (1 << ss.count) - 1
-        base = self.config.sideset_base
-        if ss.pindirs:
-            return replace(state, pin_directions=write_pins(state.pin_directions, fld, base, ss.count)), latch
-        return state, write_pins(latch, fld, base, ss.count)
-
     def step_back(self) -> bool:
-        if len(self.history) <= 1:
+        """Undo the last clock cycle. False if there is none, or if it is too long ago."""
+        if not self.history:
             return False
-        self.history.pop()
-        if self.trace:
-            self.trace.pop()
-        top = self.history[-1]
-        del self.rx_log[top.rx_len:]
+        self._restore(self.history.pop())
+        for m in self.machines:
+            m._undo()
         self.halted = None
-        t = top.state.clock
         for ev in self._in_events.values():
-            while len(ev) > 1 and ev[-1][0] > t:
+            while len(ev) > 1 and ev[-1][0] > self.clock:
                 ev.pop()
+        self._apply_inputs()
         return True
 
     def run_cycles(self, n: int, breakpoints=frozenset()) -> str:
@@ -758,35 +626,12 @@ class Session:
         target = self.clock + n
         first = True
         while self.clock < target:
-            if not first and self.reaches(breakpoints):
+            if not first and self.sm.reaches(breakpoints):
                 return "breakpoint"
             first = False
             if not self.step():
                 return "halted"
         return "done"
-
-    # -- diagnostics against the config ------------------------------------- #
-    def config_warnings(self) -> List[Tuple[int, str]]:
-        """(source line, message) for program/config mismatches."""
-        c = self.config
-        out: List[Tuple[int, str]] = []
-        for ins in self.program.instructions:
-            op, low = ins.opcode, ins.opcode & 0xFF
-            major = (op >> 13) & 7
-            dest = (low >> 5) & 7
-            if major == 3 and dest == 0:
-                bits = low & 0x1F or 32
-                if bits > c.out_count:
-                    out.append((ins.line, f"OUT PINS writes {bits} bit(s) but OUT pin count is {c.out_count}"))
-            if major == 3 and dest == 4:
-                bits = low & 0x1F or 32
-                if bits > c.out_count:
-                    out.append((ins.line, f"OUT PINDIRS writes {bits} bit(s) but OUT pin count is {c.out_count}"))
-            if major == 7 and dest in (0, 4):
-                val = low & 0x1F
-                if val >> c.set_count:
-                    out.append((ins.line, f"SET value {val} needs more than the {c.set_count} SET pin(s)"))
-        return out
 
     # -- export -------------------------------------------------------------- #
     def to_vcd(self, pins: Optional[List[int]] = None) -> str:
@@ -800,7 +645,7 @@ class Session:
             "$enddefinitions $end",
         ]
         last: Dict[int, Optional[int]] = {p: None for p in pins}
-        for t in self.trace:
+        for t in self.sm.trace:
             changes = []
             for p in pins:
                 bit = (t.pins >> p) & 1

@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 from . import simfile, theme as T
 from .dialogs import ClockDialog, PatternDialog
 from .editor import CodeEditor
-from .engine import FIFO_DEPTH, Pattern, Session, SMConfig, Wave, rotate_right
+from .engine import Pattern, Session, SMConfig, Wave, rotate_right
 from .examples import DEFAULT_EXAMPLE, EXAMPLES
 from .pioasm import Program, assemble
 from .tables import ListingTable, TraceView
@@ -66,19 +66,12 @@ library (<code>pioemu</code>). PIO assembly is assembled here and executed by <c
 <p><b>Timing.</b> A pin written by an instruction changes at the start of the cycle the instruction
 executes in, and holds through its delay cycles. A stalled instruction (WAIT, blocking PULL/PUSH,
 autopull/autopush) shows as one stall cycle per row.</p>
-<p><b>One state machine</b> is simulated (not a whole PIO block). The emulator's limits apply:</p>
-<ul>
-<li>IRQ, WAIT IRQ, MOV to PINDIRS and MOV STATUS are not supported;
-the simulation halts and tells you where.</li>
-<li>IN base, MOV bit-reverse, OUT EXEC and MOV EXEC need a version of <code>pioemu</code> that supports them; with the released
-0.88.0 the simulation halts and says so.</li>
-<li><code>.wrap</code> after instruction 0 in a multi-instruction program is treated as end-of-program.</li>
-<li>Programs see pin changes at once, unless <i>Delay inputs like the hardware</i> is on in the state
-machine config. There is no clock divider: the delay is that of a program running at the full system clock.</li>
-<li>Input pins are sampled once per instruction, so a clock that changes inside a long delay is
-seen at the next instruction boundary.</li>
-</ul>
-<p>Side-set (including <code>opt</code> and <code>pindirs</code>) is applied by this front end.</p>"""
+<p><b>Input delay.</b> Programs see the pins as late as on the hardware: outside signals after 3 cycles
+and their own outputs after 4, or 1 cycle sooner for WAIT GPIO and JMP PIN. Bypassing the input
+synchronizer of a pin takes 2 cycles off.</p>
+<p><b>Limits.</b> The RP2040 is simulated, with one state machine that runs at the full system clock.
+There is no setting yet for the clock divider, joined FIFOs or MOV STATUS, and no way to set or clear
+an IRQ flag by hand.</p>"""
 
 
 class Chip(QLabel):
@@ -207,14 +200,14 @@ class MainWindow(QMainWindow):
         b_push = QPushButton("Push")
         b_push.clicked.connect(self._push_tx)
         b_txclear = QPushButton("Clear")
-        b_txclear.clicked.connect(lambda: (self.session.clear_tx(), self._refresh()))
+        b_txclear.clicked.connect(lambda: (self.session.sm.clear_tx(), self._refresh()))
         self.tx_queue_edit = QLineEdit()
         self.tx_queue_edit.setPlaceholderText("feed queue, e.g. 0x55, 0x41")
         self.tx_queue_edit.textChanged.connect(self._tx_queue_changed)
         self.tx_queue_edit.setFont(T.mono(9.5))
         self.auto_feed = QCheckBox("Auto-feed queue into TX FIFO")
         self.auto_feed.setChecked(True)
-        self.auto_feed.toggled.connect(lambda on: setattr(self.session, "auto_feed", on))
+        self.auto_feed.toggled.connect(lambda on: setattr(self.session.sm, "auto_feed", on))
         self.queue_lbl = dim_label("")
 
         row = QHBoxLayout()
@@ -241,12 +234,12 @@ class MainWindow(QMainWindow):
         self.fifos.body.addWidget(self.rx_view)
         r2 = QHBoxLayout()
         b_pop = QPushButton("Pop")
-        b_pop.clicked.connect(lambda: (self.session.pop_rx(), self._refresh()))
+        b_pop.clicked.connect(lambda: (self.session.sm.pop_rx(), self._refresh()))
         b_rxclear = QPushButton("Clear log")
         b_rxclear.clicked.connect(self._clear_rx_log)
         self.auto_drain = QCheckBox("Auto-drain RX into log")
         self.auto_drain.setChecked(True)
-        self.auto_drain.toggled.connect(lambda on: setattr(self.session, "auto_drain", on))
+        self.auto_drain.toggled.connect(lambda on: setattr(self.session.sm, "auto_drain", on))
         r2.addWidget(self.auto_drain)
         r2.addStretch(1)
         r2.addWidget(b_pop)
@@ -459,12 +452,12 @@ class MainWindow(QMainWindow):
                 self._reset_views()
             else:
                 if res.ok:
-                    self.session.program = res.program
+                    self.session.sm.program = res.program
                 if setup_changed:
                     self.session.reset()
                     self._reset_views()
         if res.ok or load_sim:
-            prog = self.session.program
+            prog = self.session.sm.program
             self.listing.load(prog)
             self.editor.set_valid_lines(prog.line_to_addr().keys())
             self.editor.set_addr_map({i.line: i.addr for i in prog.instructions})
@@ -474,7 +467,7 @@ class MainWindow(QMainWindow):
         self._refresh()
 
     def _same_code(self, prog: Program) -> bool:
-        cur = self.session.program
+        cur = self.session.sm.program
         return (
             cur.opcodes == prog.opcodes
             and (cur.wrap_target, cur.wrap_top) == (prog.wrap_target, prog.wrap_top)
@@ -482,7 +475,7 @@ class MainWindow(QMainWindow):
         )
 
     def _use_setup(self, setup: simfile.SimSetup):
-        self.session.config = setup.config
+        self.session.sm.config = setup.config
         self.session.load_inputs(setup.static_inputs, setup.drivers)
         self.config.load(setup.config)
 
@@ -507,12 +500,7 @@ class MainWindow(QMainWindow):
         self.trace.model_.sync()
 
     def _mapped_mask(self) -> int:
-        from .engine import pin_mask
-
-        c = self.session.config
-        return pin_mask(c.out_base, c.out_count) | pin_mask(c.set_base, c.set_count) | pin_mask(
-            c.sideset_base, self.session.program.side_set.count
-        )
+        return self.session.sm.output_pins()
 
     def _update_problems(self):
         res = self._last_res
@@ -521,7 +509,7 @@ class MainWindow(QMainWindow):
         items = [(d.line, d.severity, d.message) for d in res.diagnostics]
         items += [(0, "warning", m) for m in self._sim_problems]
         if res.ok:
-            items += [(ln, "warning", m) for ln, m in self.session.config_warnings()]
+            items += [(ln, "warning", m) for ln, m in self.session.sm.config_warnings()]
         for line, sev, msg in items:
             if line:
                 diag[line] = "error" if sev == "error" or diag.get(line) == "error" else "warning"
@@ -603,7 +591,7 @@ class MainWindow(QMainWindow):
             if reason == "halted":
                 self.status_msg.setText(s.halted or "")
             elif reason == "breakpoint":
-                ins = s.current_instruction()
+                ins = s.sm.current_instruction()
                 self.status_msg.setText(f"Breakpoint at line {ins.line if ins else '?'}")
             elif reason == "done":
                 self.status_msg.setText(f"Ran to clock {s.clock}")
@@ -613,10 +601,10 @@ class MainWindow(QMainWindow):
         s = self.session
         if self._stop_clock is not None and s.clock >= self._stop_clock:
             return "done"
-        pc = s.state.program_counter
-        if not self._skip_bp_once and s.delay_left == 0 and s.reaches(self._bp_addrs):
+        pc = s.sm.state.program_counter
+        if not self._skip_bp_once and s.sm.reaches(self._bp_addrs):
             # Stop on reaching the instruction, not again on every cycle it spends stalled.
-            last = s.trace[-1] if s.trace else None
+            last = s.sm.trace[-1] if s.sm.trace else None
             if not (last and last.stalled and last.pc == pc):
                 return "breakpoint"
         self._skip_bp_once = False
@@ -638,10 +626,10 @@ class MainWindow(QMainWindow):
         instruction and run out its delay."""
         self._stop()
         s = self.session
-        while s.delay_left and s.step():
+        while s.sm.delay_left and s.step():
             pass
         if s.step():
-            while s.delay_left and s.step():
+            while s.sm.delay_left and s.step():
                 pass
         self.status_msg.setText(s.halted or "")
         self._refresh()
@@ -649,7 +637,8 @@ class MainWindow(QMainWindow):
     def _step_back(self):
         self._stop()
         if not self.session.step_back():
-            self.status_msg.setText("Already at the start")
+            at_start = self.session.clock == 0
+            self.status_msg.setText("Already at the start" if at_start else "Cannot step back any further")
         self._refresh()
 
     def _reset(self):
@@ -666,7 +655,7 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- breakpoints --
     def _breakpoints_changed(self):
-        l2a = self.session.program.line_to_addr()
+        l2a = self.session.sm.program.line_to_addr()
         self._bp_addrs = {l2a[l] for l in self.editor.breakpoint_lines if l in l2a}
 
     def _toggle_bp_at_cursor(self):
@@ -682,7 +671,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------- state-machine config --
     def _config_changed(self):
         self._stop()
-        self.session.config = self.config.to_config(self.session.config)
+        self.session.sm.config = self.config.to_config(self.session.sm.config)
         self.session.reset()
         self._reset_views()
         if self._last_res and self._last_res.ok:
@@ -701,8 +690,8 @@ class MainWindow(QMainWindow):
         if v is None:
             self.status_msg.setText("Enter a number such as 42, 0x2A or 0b101010")
             return
-        if not self.session.push_tx(v):
-            self.status_msg.setText(f"TX FIFO is full ({FIFO_DEPTH} entries)")
+        if not self.session.sm.push_tx(v):
+            self.status_msg.setText(f"TX FIFO is full ({self.session.sm.tx_depth} entries)")
         else:
             self.tx_entry.clear()
         self._refresh()
@@ -725,18 +714,17 @@ class MainWindow(QMainWindow):
                     words.append(v & 0xFFFFFFFF)
         self.tx_queue_edit.setStyleSheet("" if ok else f"border-color: {T.RED};")
         if ok:
-            self.session.tx_queue = words
+            self.session.sm.tx_queue = words
             self.setup.tx = words
         self._refresh_queue_label()
         self._update_title()
 
     def _refresh_queue_label(self):
-        n = len(self.session.tx_queue)
-        self.queue_lbl.setText(f"{min(self.session.tx_pos, n)}/{n} fed" if n else "")
+        n = len(self.session.sm.tx_queue)
+        self.queue_lbl.setText(f"{min(self.session.sm.tx_pos, n)}/{n} fed" if n else "")
 
     def _clear_rx_log(self):
-        self.session.rx_log.clear()
-        self.session._replace_top(rx_len=0)
+        self.session.sm.rx_log.clear()
         self.rx_list.clear()
         self._rx_shown = 0
 
@@ -744,14 +732,14 @@ class MainWindow(QMainWindow):
     def _flip_bit(self, key: str, bit: int):
         if self._running:
             return
-        st = self.session.state
+        st = self.session.sm.state
         cur = {
             "x": st.x_register,
             "y": st.y_register,
             "isr": st.input_shift_register.contents,
             "osr": st.output_shift_register.contents,
         }[key]
-        self.session.set_register(key, cur ^ (1 << bit))
+        self.session.sm.set_register(key, cur ^ (1 << bit))
         self._refresh()
 
     # --------------------------------------------------------------------- GPIO --
@@ -810,7 +798,7 @@ class MainWindow(QMainWindow):
 
     def _current_setup(self) -> simfile.SimSetup:
         s = self.session
-        return simfile.SimSetup(replace(s.config), list(s.tx_queue), dict(s.drivers), s.input_levels)
+        return simfile.SimSetup(replace(s.sm.config), list(s.sm.tx_queue), dict(s.drivers), s.input_levels)
 
     def _save(self, as_new: bool = False):
         path = self.path
@@ -855,8 +843,8 @@ class MainWindow(QMainWindow):
         if path:
             s = self.session
             lines = ["clock,cycles,pc,instruction,x,y,gpio,stalled\n"]
-            for e in s.trace:
-                text = s.entry_text(e).replace('"', "'")
+            for e in s.sm.trace:
+                text = s.sm.entry_text(e).replace('"', "'")
                 lines.append(f'{e.clock},{e.cycles},{e.pc},"{text}",{e.x},{e.y},0x{e.pins:08X},{int(e.stalled)}\n')
             if self._write_export(path, "".join(lines)):
                 self.status_msg.setText(f"Wrote {path}")
@@ -889,7 +877,7 @@ class MainWindow(QMainWindow):
     def _pin_hint(self, ins) -> Optional[str]:
         """What the next instruction would read from the pins, and whether that is out of date."""
         s = self.session
-        values = s.observed_pins(ins.opcode)
+        values = s.sm.visible_pins(ins.opcode)
         hint = self._pin_reading(ins, values)
         if hint and hint != self._pin_reading(ins, s.pin_view()[0]):
             hint += f" <span style='color:{T.AMBER}'>· the pins have changed since (input delay)</span>"
@@ -900,7 +888,7 @@ class MainWindow(QMainWindow):
         s = self.session
         op = ins.opcode
         major, low = (op >> 13) & 7, op & 0xFF
-        base = s.config.in_base
+        base = s.sm.config.in_base
         dim, hi = T.DIM, T.ACCENT
 
         def b(v, n):
@@ -921,7 +909,7 @@ class MainWindow(QMainWindow):
             verdict = f"<b style='color:{T.GREEN}'>satisfied, proceeds</b>" if ok else f"<b style='color:{T.AMBER}'>not met, stalls</b>"
             return f"<span style='color:{dim}'>WAIT: GPIO{idx} = {lvl}, needs {pol} →</span> {verdict}"
         if major == 0 and (low >> 5) & 7 == 6:  # JMP PIN
-            pin = s.config.jmp_pin
+            pin = s.sm.config.jmp_pin
             lvl = (values >> pin) & 1
             verdict = f"<b style='color:{hi}'>jump taken</b>" if lvl else "<b>not taken</b>"
             return f"<span style='color:{dim}'>JMP PIN: GPIO{pin} = {lvl} →</span> {verdict}"
@@ -933,7 +921,7 @@ class MainWindow(QMainWindow):
     def _refresh_pins(self):
         s = self.session
         values, dirs = s.pin_view()
-        c = s.config
+        c = s.sm.config
         roles: Dict[int, str] = {}
 
         def add(base, count, tag):
@@ -942,7 +930,7 @@ class MainWindow(QMainWindow):
 
         add(c.out_base, c.out_count, "O")
         add(c.set_base, c.set_count, "S")
-        add(c.sideset_base, s.program.side_set.count, "D")
+        add(c.sideset_base, s.sm.program.side_set.count, "D")
         add(c.jmp_pin, 1, "J")
         drivers = {}
         for p, d in s.drivers.items():
@@ -951,16 +939,16 @@ class MainWindow(QMainWindow):
 
     def _refresh(self):
         s = self.session
-        st = s.state
-        prev = s.history[-2].state if len(s.history) > 1 else st
-        ins = s.current_instruction()
-        stalled = bool(s.trace and s.trace[-1].stalled)
+        st = s.sm.state
+        prev = s.sm.previous_state
+        ins = s.sm.current_instruction()
+        stalled = bool(s.sm.trace and s.sm.trace[-1].stalled)
 
         if s.halted:
             self.status_chip.set("HALTED", "halt")
-        elif s.delay_left:
-            k = s.delay_total - s.delay_left
-            self.status_chip.set(f"DELAY {k}/{s.delay_total}", "delay")
+        elif s.sm.delay_left:
+            k = s.sm.delay_total - s.sm.delay_left
+            self.status_chip.set(f"DELAY {k}/{s.sm.delay_total}", "delay")
         elif self._running:
             self.status_chip.set("STALLED" if stalled else "RUNNING", "stall" if stalled else "run")
         else:
@@ -971,18 +959,18 @@ class MainWindow(QMainWindow):
             self.halt_lbl.show()
         else:
             self.halt_lbl.hide()
-        act = s.active_instruction()
-        if s.delay_left and act:
-            done = s.delay_total - s.delay_left
+        act = s.sm.active_instruction()
+        if s.sm.delay_left and act:
+            done = s.sm.delay_total - s.sm.delay_left
             nxt = (f"<b>{escape(ins.text)}</b>" if ins else "outside program")
             self.next_lbl.setText(
                 f"<span style='color:{T.DELAY}'>delaying after</span> <b>{escape(act.text)}</b> "
-                f"<span style='color:{T.DELAY}'>— delay cycle {done} of {s.delay_total}, "
-                f"{s.delay_left} left</span><br>"
+                f"<span style='color:{T.DELAY}'>— delay cycle {done} of {s.sm.delay_total}, "
+                f"{s.sm.delay_left} left</span><br>"
                 f"<span style='color:{T.DIM}'>next: PC {st.program_counter} →</span> {nxt}"
             )
         elif ins:
-            source = f"PC {st.program_counter}" if s.exec_opcode is None else f"exec from {ins.addr}"
+            source = f"PC {ins.addr}" if s.sm.exec_opcode is None else f"exec from {ins.addr}"
             self.next_lbl.setText(
                 f"<span style='color:{T.DIM}'>{source} →</span> "
                 f"<b>{escape(ins.text)}</b>  <span style='color:{T.FAINT}'>0x{ins.opcode:04X}</span>"
@@ -990,29 +978,29 @@ class MainWindow(QMainWindow):
         else:
             self.next_lbl.setText(f"PC {st.program_counter} (outside program)")
         hint = self._pin_hint(ins) if ins else None
-        if hint and s.delay_left:
-            hint = (f"<span style='color:{T.FAINT}'>executes in {s.delay_left} cycle"
-                    f"{'s' if s.delay_left != 1 else ''}; if it ran now:</span><br>" + hint)
+        if hint and s.sm.delay_left:
+            hint = (f"<span style='color:{T.FAINT}'>executes in {s.sm.delay_left} cycle"
+                    f"{'s' if s.sm.delay_left != 1 else ''}; if it ran now:</span><br>" + hint)
         self.hint_lbl.setVisible(bool(hint))
         self.hint_lbl.setText(hint or "")
-        self.pc_status.setText(f"clock {st.clock}   PC {st.program_counter}   steps {len(s.trace)}   ")
+        self.pc_status.setText(f"clock {st.clock}   PC {st.program_counter}   steps {len(s.sm.trace)}   ")
 
         self.regs.update_from(st, prev)
-        self.tx_view.set_items(st.transmit_fifo)
-        self.rx_view.set_items(st.receive_fifo)
+        self.tx_view.set_items(st.transmit_fifo, s.sm.tx_depth)
+        self.rx_view.set_items(st.receive_fifo, s.sm.rx_depth)
         self._refresh_queue_label()
-        if len(s.rx_log) != self._rx_shown:
-            if len(s.rx_log) < self._rx_shown:
+        if len(s.sm.rx_log) != self._rx_shown:
+            if len(s.sm.rx_log) < self._rx_shown:
                 self.rx_list.clear()
                 self._rx_shown = 0
-            first = max(self._rx_shown, len(s.rx_log) - RX_LOG_ROWS)
-            self.rx_list.addItems([f"clk {clk:<8} 0x{v:08X}   {v}" for clk, v in s.rx_log[first:]])
+            first = max(self._rx_shown, len(s.sm.rx_log) - RX_LOG_ROWS)
+            self.rx_list.addItems([f"clk {clk:<8} 0x{v:08X}   {v}" for clk, v in s.sm.rx_log[first:]])
             for _ in range(self.rx_list.count() - RX_LOG_ROWS):
                 self.rx_list.takeItem(0)
-            self._rx_shown = len(s.rx_log)
+            self._rx_shown = len(s.sm.rx_log)
             self.rx_list.scrollToBottom()
 
-        self.editor.set_exec_line(act.line if act else 0, delay=bool(s.delay_left))
+        self.editor.set_exec_line(act.line if act else 0, delay=bool(s.sm.delay_left))
         self.listing.highlight(act.addr if act else st.program_counter)
         self.wave.refresh()
         self.trace.refresh()

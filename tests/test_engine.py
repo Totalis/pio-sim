@@ -2,7 +2,7 @@ import pytest
 
 from pio_sim import engine
 from pio_sim.engine import SMConfig, Session, Wave
-from pio_sim.pioasm import assemble
+from pio_sim.pioasm import Program, assemble
 from tests.test_pioasm import BLINK, UART_TX, WS2812
 
 
@@ -15,7 +15,7 @@ def make(src, **cfg):
 def pin_edges(s, pin=0):
     """[(clock, level)] of changes on a pin from the trace."""
     out, last = [], None
-    for t in s.trace:
+    for t in s.sm.trace:
         bit = (t.pins >> pin) & 1
         if bit != last:
             out.append((t.clock, bit))
@@ -27,8 +27,8 @@ def test_blink_stalls_on_empty_fifo_then_toggles_with_period():
     s = make(BLINK, set_count=1)
     for _ in range(5):
         s.step()
-    assert s.state.program_counter == 0 and all(t.stalled for t in s.trace)  # pull block stalls
-    s.push_tx(3)
+    assert s.sm.state.program_counter == 0 and all(t.stalled for t in s.sm.trace)  # pull block stalls
+    s.sm.push_tx(3)
     s.run_cycles(60)
     edges = pin_edges(s)
     # drop the initial level sample at the start, keep real transitions
@@ -40,11 +40,10 @@ def test_blink_stalls_on_empty_fifo_then_toggles_with_period():
 def test_ws2812_pulse_widths_match_datasheet_timing():
     # bit 1 -> high T1+T2 = 7 cycles, low T3 = 3 cycles.  bit 0 -> high T1 = 2, low T2+T3 = 8.
     s = make(WS2812, set_count=1, out_count=1, sideset_base=0, autopull=True, pull_threshold=24)
-    s.config.outputs_init = True
-    s.reset()
     # 0b101 MSB-first from a left-shifting OSR
-    s.config.shift_osr_right = False
-    s.push_tx(0b101 << 29)  # only first 3 bits matter for this check
+    s.sm.config.shift_osr_right = False
+    s.reset()
+    s.sm.push_tx(0b101 << 29)  # only first 3 bits matter for this check
     s.run_cycles(35)
     edges = pin_edges(s)
     widths = [(b[0] - a[0], a[1]) for a, b in zip(edges, edges[1:])]
@@ -54,7 +53,7 @@ def test_ws2812_pulse_widths_match_datasheet_timing():
 
 def test_uart_tx_sends_8n1_frame_with_optional_sideset():
     s = make(UART_TX, out_base=0, out_count=1, sideset_base=0)
-    s.push_tx(0x55)  # 0b01010101, LSB first on the wire: 1 0 1 0 1 0 1 0
+    s.sm.push_tx(0x55)  # 0b01010101, LSB first on the wire: 1 0 1 0 1 0 1 0
     s.run_cycles(8 * 10 + 8)
     edges = pin_edges(s)
     # Idle-high isn't driven until the first pull (side 1), then start bit low for 8 cycles
@@ -64,7 +63,7 @@ def test_uart_tx_sends_8n1_frame_with_optional_sideset():
         t = start + 8 * bit
         # level at clock t from the trace
         lvl = None
-        for e in s.trace:
+        for e in s.sm.trace:
             if e.clock <= t:
                 lvl = e.pins & 1
         levels.append(lvl)
@@ -77,191 +76,194 @@ def test_step_back_restores_everything():
     s = make("set x, 5\nset pins, 1\nmov y, x\n", set_count=1)
     snaps = []
     for _ in range(3):
-        snaps.append((s.state.x_register, s.state.y_register, s.state.pin_values, s.state.program_counter, s.clock))
+        snaps.append((s.sm.state.x_register, s.sm.state.y_register, s.sm.state.pin_values, s.sm.state.program_counter, s.clock))
         s.step()
-    assert s.state.y_register == 5
+    assert s.sm.state.y_register == 5
     for expected in reversed(snaps):
         assert s.step_back()
-        st = s.state
+        st = s.sm.state
         assert (st.x_register, st.y_register, st.pin_values, st.program_counter, s.clock) == expected
     assert not s.step_back()
-    assert s.trace == []
+    assert s.sm.trace == []
 
 
 def test_delay_cycles_are_separate_steps():
     s = make("set pins, 1 [3]\nset pins, 0 [1]", set_count=1)
     s.step()
-    assert (s.clock, s.delay_left, s.delay_total) == (1, 3, 3)
-    assert s.state.pin_values & 1 == 1                     # the instruction's effect is immediate
-    assert s.state.program_counter == 1                    # PC already points at the next instruction
-    assert s.active_instruction().addr == 0                # ...but the machine is still "in" instruction 0
+    assert (s.clock, s.sm.delay_left, s.sm.delay_total) == (1, 3, 3)
+    assert s.sm.state.pin_values & 1 == 1                     # the instruction's effect is immediate
+    assert s.sm.state.program_counter == 1                    # PC already points at the next instruction
+    assert s.sm.active_instruction().addr == 0                # ...but the machine is still "in" instruction 0
     for k in (1, 2, 3):
         s.step()
-        assert s.clock == 1 + k and s.delay_left == 3 - k
-        e = s.trace[-1]
+        assert s.clock == 1 + k and s.sm.delay_left == 3 - k
+        e = s.sm.trace[-1]
         assert (e.delay, e.delay_total, e.pc, e.pins & 1) == (k, 3, 0, 1)   # held high
-    assert s.delay_left == 0 and s.active_instruction().addr == 1
+    assert s.sm.delay_left == 0 and s.sm.active_instruction().addr == 1
     s.run_cycles(2)
-    assert [(t.pc, t.delay) for t in s.trace] == [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1)]
-    assert all(t.cycles == 1 for t in s.trace) and s.clock == 6
+    assert [(t.pc, t.delay) for t in s.sm.trace] == [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1)]
+    assert all(t.cycles == 1 for t in s.sm.trace) and s.clock == 6
 
 
 def test_step_back_works_cycle_by_cycle_through_a_delay():
     s = make("nop [2]\nnop", set_count=1)
     s.step(); s.step()
-    assert (s.clock, s.delay_left) == (2, 1)
+    assert (s.clock, s.sm.delay_left) == (2, 1)
     s.step_back()
-    assert (s.clock, s.delay_left) == (1, 2)
+    assert (s.clock, s.sm.delay_left) == (1, 2)
     s.step_back()
-    assert (s.clock, s.delay_left, len(s.trace)) == (0, 0, 0)
+    assert (s.clock, s.sm.delay_left, len(s.sm.trace)) == (0, 0, 0)
 
 
 def test_in_samples_pin_as_of_its_own_cycle_not_the_delay_before_it():
     def run(toggle_clock):
-        s = make("nop [2]\nin pins, 1\npush", outputs_init=False, autopush=False)
+        s = make("nop [5]\nin pins, 1\npush", outputs_init=False, autopush=False)
         while s.clock < toggle_clock:
             s.step()
         s.set_input(0, 1)                      # change lands on this clock
-        s.run_cycles(6)
-        return s.rx_log[0][1] >> 31, s       # PUSH moved the sampled word into the RX log
-    # nop at 0, delay cycles 1-2, IN executes at clock 3
-    assert run(2)[0] == 1      # changed during the last delay cycle -> IN sees it
-    assert run(3)[0] == 1      # changed on the very cycle IN executes -> IN sees it
-    assert run(4)[0] == 0      # changed after IN ran -> IN does not
+        s.run_cycles(8)
+        return s.sm.rx_log[0][1] >> 31, s       # PUSH moved the sampled word into the RX log
+    # nop at 0, delay cycles 1-5, IN executes at clock 6 and sees the pins of 3 cycles earlier
+    assert run(2)[0] == 1
+    assert run(3)[0] == 1
+    assert run(4)[0] == 0
     s = run(3)[1]
-    assert [t.pc for t in s.trace[:5]] == [0, 0, 0, 1, 2]
+    assert [t.pc for t in s.sm.trace[:8]] == [0, 0, 0, 0, 0, 0, 1, 2]
 
 
 def test_inputs_wait_and_in_pins_respect_pin_directions():
     s = make("wait 1 gpio 3\nin pins, 4\npush\n", out_count=1, set_count=1)
-    s.config.outputs_init = False
+    s.sm.config.outputs_init = False
     s.reset()
     s.step()
     s.step()
-    assert s.state.program_counter == 0 and s.trace[-1].stalled  # still waiting
+    assert s.sm.state.program_counter == 0 and s.sm.trace[-1].stalled  # still waiting
     for pin in (1, 3):
         s.set_input(pin, 1)
+    s.run_cycles(2)
+    assert s.sm.state.program_counter == 0  # not seen yet
     s.step()  # wait satisfied
-    assert s.state.program_counter == 1
+    assert s.sm.state.program_counter == 1
     s.step()  # in pins, 4
     s.step()  # push
     # ISR shifts right by default so the 4 input bits land at the top of the register
-    assert s.rx_log[0][1] >> 28 == 0b1010
+    assert s.sm.rx_log[0][1] >> 28 == 0b1010
 
 
 def test_square_wave_input_toggles():
     w = Wave(period=4)
     assert [w.level(c) for c in range(8)] == [0, 0, 1, 1, 0, 0, 1, 1]
     s = make("wait 1 gpio 5\nset x, 1", out_count=1, set_count=1)
-    s.config.outputs_init = False
+    s.sm.config.outputs_init = False
     s.reset()
     s.set_driver(5, Wave(period=8))
-    s.run_cycles(6)
-    assert s.state.x_register == 1  # clock rose at cycle 4
+    s.run_cycles(8)
+    assert s.sm.state.x_register == 1  # clock rose at cycle 4, which was seen at 6
 
 
 def test_tx_queue_autofeed_and_rx_autodrain():
     s = make("pull\npush\n", set_count=1)
-    s.tx_queue = [7, 8, 9]
+    s.sm.tx_queue = [7, 8, 9]
     s.run_cycles(12)
-    assert [v for _, v in s.rx_log] == [0, 0, 0]  # the ISR is never loaded
-    assert s.tx_pos == 3 and s.trace[-1].stalled  # the queue ran out
+    assert [v for _, v in s.sm.rx_log] == [0, 0, 0]  # the ISR is never loaded
+    assert s.sm.tx_pos == 3 and s.sm.trace[-1].stalled  # the queue ran out
     s2 = make("pull\nmov isr, osr\npush\n")
-    s2.tx_queue = [7, 8]
+    s2.sm.tx_queue = [7, 8]
     s2.run_cycles(8)
-    assert [v for _, v in s2.rx_log][:2] == [7, 8]
+    assert [v for _, v in s2.sm.rx_log][:2] == [7, 8]
 
 
 def test_manual_fifo_poking_and_rx_pop():
     s = make("pull\nmov isr, osr\npush\n")
-    s.auto_drain = False
-    assert all(s.push_tx(i) for i in range(4))
-    assert not s.push_tx(99)  # FIFO depth is 4
+    s.sm.auto_drain = False
+    assert all(s.sm.push_tx(i) for i in range(4))
+    assert not s.sm.push_tx(99)  # FIFO depth is 4
     s.run_cycles(3)
-    assert list(s.state.receive_fifo) == [0]
-    assert s.pop_rx() == 0 and not s.state.receive_fifo
+    assert list(s.sm.state.receive_fifo) == [0]
+    assert s.sm.pop_rx() == 0 and not s.sm.state.receive_fifo
 
 
-def test_unsupported_instructions_halt_with_message():
-    for src, needle in [("irq set 0", "IRQ"), ("mov pindirs, x", "PINDIRS")]:
-        s = make(src)
-        assert not s.step()
-        assert needle in s.halted
-    s = make("wait 1 irq 0")
-    assert not s.step() and "WAIT IRQ" in s.halted
+def test_running_into_an_address_without_an_instruction_halts_with_message():
+    s = make("nop\nout pc, 5", init_osr=7)
+    s.sm.tx_queue = [1]
+    assert s.run_cycles(9) == "halted" and s.clock == 2
+    assert s.halted == "PC 7 is outside the program (0..1)" and not s.step()
+    assert s.step_back() and not s.halted and s.sm.state.program_counter == 1
+    assert not Session(Program()).step()  # nothing assembled
 
 
-needs_in_base = pytest.mark.skipif(not engine.HAS_IN_BASE, reason="this pioemu has no in_base")
-needs_exec = pytest.mark.skipif(not engine.HAS_EXEC, reason="this pioemu has no EXEC")
-needs_bit_reverse = pytest.mark.skipif(not engine.HAS_BIT_REVERSE, reason="this pioemu has no MOV ::")
+def test_failed_step_does_not_use_up_the_feed_queue():
+    s = make("nop", start_pc=5)
+    s.sm.tx_queue = [1]
+    assert not s.step() and s.sm.tx_pos == 0 and not s.sm.state.transmit_fifo
 
 
-@needs_bit_reverse
+def test_irq_wait_shows_as_a_stall_of_its_instruction():
+    s = make("irq wait 2 [1]\nset x, 1")
+    s.run_cycles(3)
+    assert s.sm.state.irq_flags == 1 << 2 and s.sm.current_instruction().text == "irq wait 2 [1]"
+    assert not s.sm.reaches({1})  # although the PC has moved on
+    s.block.clear_irq_flags(1 << 2)
+    while not s.sm.state.x_register:
+        assert s.step() and s.clock < 10
+    assert {t.pc for t in s.sm.trace[:-1]} == {0} and [t.delay for t in s.sm.trace[-2:]] == [1, 0]
+    assert [t.stalled for t in s.sm.trace[:3]] == [False, True, True] and s.sm.trace[-2].delay_total == 1
+
+
+def test_reserved_instructions_run():
+    s = make(".word 0xE0FF\n.word 0xA07A\nset x, 1")  # set to 7; mov to 3, as mov pindirs of the RP2350
+    s.run_cycles(3)
+    assert s.sm.state.x_register == 1 and s.sm.state.pin_directions == 1
+
+
 def test_mov_bit_reverse():
     s = make("mov x, ::y", init_y=0xDEADBEEF)
-    assert s.step() and s.state.x_register == 0xF77DB57B
+    assert s.step() and s.sm.state.x_register == 0xF77DB57B
 
 
-@needs_bit_reverse
 def test_mov_bit_reverse_to_pins_uses_the_out_mapping():
     s = make("mov pins, ::y", init_y=0xC0000000, out_base=8, out_count=3)  # reversed: 0b011
     s.step()
-    assert s.state.pin_values == 0x300
+    assert s.sm.state.pin_values == 0x300
 
 
-@needs_in_base
 def test_in_base_maps_in_mov_and_wait_pin():
     s = make("in pins, 3\nmov x, pins\nwait 1 pin, 2\nnop", in_base=30, outputs_init=False)
     s.load_inputs((1 << 30) | (1 << 0), {})  # pins 30, 31, 0 read as 1, 0, 1
     s.step()
-    assert s.state.input_shift_register.contents == 0b101 << 29
+    assert s.sm.state.input_shift_register.contents == 0b101 << 29
     s.step()
-    assert s.state.x_register == 0b101
+    assert s.sm.state.x_register == 0b101
     s.step()
-    assert s.state.program_counter == 3 and not s.trace[-1].stalled
+    assert s.sm.state.program_counter == 3 and not s.sm.trace[-1].stalled
 
 
-@needs_in_base
 def test_wait_gpio_and_jmp_pin_ignore_in_base():
     s = make("wait 1 gpio, 2\njmp pin, there\nnop\nthere: nop", in_base=5, jmp_pin=2)
     s.load_inputs(1 << 2, {})
     s.run_cycles(2)
-    assert s.state.program_counter == 3
-
-
-def test_older_pioemu_halts_instead_of_misbehaving(monkeypatch):
-    monkeypatch.setattr(engine, "HAS_IN_BASE", False)
-    monkeypatch.setattr(engine, "HAS_BIT_REVERSE", False)
-    monkeypatch.setattr(engine, "HAS_EXEC", False)
-    for src in ("out exec, 16", "mov exec, x"):
-        s = make(src)
-        assert not s.step() and "EXEC" in s.halted
-    s = make("mov x, ::y")
-    assert not s.step() and "bit-reverse" in s.halted
-    s = make("in pins, 1", in_base=3)
-    assert not s.step() and "IN base" in s.halted
-    assert make("in pins, 1").step()  # the default needs no support
+    assert s.sm.state.program_counter == 3
 
 
 def test_jmp_x_decrement_loop_counts():
     s = make("set x, 3\nlp: jmp x-- lp\nset y, 1\n")
     s.run_cycles(6)  # set x,3 + four jmp x-- (3,2,1 taken; 0 falls through) + set y,1
-    assert s.state.y_register == 1 and s.state.x_register == 0xFFFFFFFF
+    assert s.sm.state.y_register == 1 and s.sm.state.x_register == 0xFFFFFFFF
 
 
 def test_side_set_pindirs_and_base():
     s = make(".side_set 1 pindirs\nnop side 1\nnop side 0", sideset_base=4)
-    s.config.outputs_init = False
+    s.sm.config.outputs_init = False
     s.reset()
     s.step()
-    assert s.state.pin_directions == 1 << 4
+    assert s.sm.state.pin_directions == 1 << 4
     s.step()
-    assert s.state.pin_directions == 0
+    assert s.sm.state.pin_directions == 0
 
 
 def test_config_warnings():
     s = make("out pins, 8\nset pins, 31", out_count=1, set_count=1)
-    msgs = [m for _, m in s.config_warnings()]
+    msgs = [m for _, m in s.sm.config_warnings()]
     assert any("OUT PINS" in m for m in msgs) and any("SET value" in m for m in msgs)
 
 
@@ -294,12 +296,12 @@ bitloop:
     s = make(src, autopush=True, push_threshold=8, outputs_init=False)
     s.set_driver(0, Pattern("0" + "10000010" + "1", 8, start=20))
     s.run_cycles(120)
-    assert s.rx_log and s.rx_log[0][1] >> 24 == 0x41  # 'A', ISR shifts right so byte sits in top 8 bits
+    assert s.sm.rx_log and s.sm.rx_log[0][1] >> 24 == 0x41  # 'A', ISR shifts right so byte sits in top 8 bits
 
 
 def test_initial_register_values_applied():
     s = make("nop", init_x=5, init_y=6, init_isr=7)
-    st = s.state
+    st = s.sm.state
     assert (st.x_register, st.y_register, st.input_shift_register.contents) == (5, 6, 7)
 
 
@@ -311,7 +313,7 @@ def test_input_change_is_immediate_and_applies_from_that_clock():
     assert s.pin_view()[0] & 1 == 1          # visible without stepping
     assert s.input_edges(0, 0, 2) == [(0, 0), (2, 1)]   # edge exactly at clock 2, not earlier
     s.step()
-    assert s.trace[-1].pins & 1 == 1 and s.trace[0].pins & 1 == 0 == s.trace[1].pins & 1
+    assert s.sm.trace[-1].pins & 1 == 1 and s.sm.trace[0].pins & 1 == 0 == s.sm.trace[1].pins & 1
 
 
 def test_step_back_undoes_input_changes_made_later():
@@ -343,12 +345,12 @@ def test_reset_keeps_current_inputs_as_baseline():
     assert s.pin_view()[0] >> 7 & 1 == 1 and s.input_levels == 1 << 7
 
 
-# -- output latch: what the program wrote to a pin survives while the pin is an input -------- #
+# -- written values: what the program wrote to a pin survives while the pin is an input -------- #
 
 
 def pin0(s):
     """[(direction, level)] of GPIO0 for every cycle so far."""
-    return [(t.dirs & 1, t.pins & 1) for t in s.trace]
+    return [(t.dirs & 1, t.pins & 1) for t in s.sm.trace]
 
 
 def test_open_drain_drives_low_again_after_release():
@@ -379,23 +381,23 @@ def test_stalled_out_does_not_latch_the_input_level():
     s = make("out pins, 1\nset pindirs, 1\nnop", outputs_init=False, autopull=True)
     s.set_input(0, 1)
     s.run_cycles(3)  # stalled on an empty FIFO with the pin externally high
-    s.push_tx(0)
+    s.sm.push_tx(0)
     s.run_cycles(4)
     assert pin0(s)[-1] == (1, 0)
 
 
-def test_step_back_restores_the_latch():
+def test_step_back_restores_the_written_value_of_an_input():
     s = make("set pins, 1\nset pins, 0\nnop", outputs_init=False)
     s.run_cycles(2)
-    assert s.history[-1].latch & 1 == 0
+    assert s.block.state.output_values & 1 == 0
     s.step_back()
-    assert s.history[-1].latch & 1 == 1
+    assert s.block.state.output_values & 1 == 1
 
 
 def test_mov_pins_uses_the_out_mapping():
     s = make("set x, 31\nmov pins, x\nnop", out_base=8, out_count=2)
     s.run_cycles(3)
-    assert [t.pins for t in s.trace] == [0, 0x300, 0x300]
+    assert [t.pins for t in s.sm.trace] == [0, 0x300, 0x300]
 
 
 @pytest.mark.parametrize("src, cfg", [
@@ -406,9 +408,9 @@ def test_mov_pins_uses_the_out_mapping():
 ])
 def test_output_pins_wrap_past_gpio31(src, cfg):
     s = make(src, **cfg)
-    assert s.state.pin_directions & 0xC0000007 == 0xC0000007  # mapped pins start as outputs
+    assert s.sm.state.pin_directions & 0xC0000007 == 0xC0000007  # mapped pins start as outputs
     s.step()
-    assert s.state.pin_values == 0xC0000007
+    assert s.sm.state.pin_values == 0xC0000007
 
 
 @pytest.mark.parametrize("src, cfg", [
@@ -419,19 +421,18 @@ def test_output_pins_wrap_past_gpio31(src, cfg):
 def test_pin_directions_wrap_past_gpio31(src, cfg):
     s = make(src, outputs_init=False, **cfg)
     s.step()
-    assert s.state.pin_directions == 0x40000005  # 0b10101 from GPIO30: pins 30, 0 and 2
+    assert s.sm.state.pin_directions == 0x40000005  # 0b10101 from GPIO30: pins 30, 0 and 2
 
 
 def test_out_stalled_on_autopull_leaves_the_pins_alone():
     s = make("out pindirs, 4", out_base=30, out_count=4, autopull=True, outputs_init=False)
     s.step()
-    assert s.trace[-1].stalled and s.state.pin_directions == 0
+    assert s.sm.trace[-1].stalled and s.sm.state.pin_directions == 0
 
 
 # -- OUT EXEC and MOV EXEC ------------------------------------------------------------------ #
 
 
-@needs_exec
 @pytest.mark.parametrize("src, cfg", [
     ("out exec, 16", dict(init_osr=0xE225)),  # set x, 5 [2]
     ("mov exec, y", dict(init_y=0xE225)),
@@ -440,84 +441,73 @@ def test_exec_runs_the_supplied_instruction_without_moving_the_pc(src, cfg):
     s = make(f"nop\n{src}\nnop", **cfg)
     s.step()
     s.step()
-    assert s.state.program_counter == 2 and s.exec_opcode == 0xE225 and s.state.x_register == 0
-    assert s.current_instruction().text == "set x, 5 [2]" and s.current_instruction().addr == 1
+    assert s.sm.state.program_counter == 2 and s.sm.exec_opcode == 0xE225 and s.sm.state.x_register == 0
+    assert s.sm.current_instruction().text == "set x, 5 [2]" and s.sm.current_instruction().addr == 1
     s.step()
-    assert s.state.program_counter == 2 and s.exec_opcode is None and s.state.x_register == 5
-    assert s.active_instruction().text == "set x, 5 [2]" and s.delay_left == 2
+    assert s.sm.state.program_counter == 2 and s.sm.exec_opcode is None and s.sm.state.x_register == 5
+    assert s.sm.active_instruction().text == "set x, 5 [2]" and s.sm.delay_left == 2
     s.run_cycles(3)
-    assert [s.entry_text(t) for t in s.trace] == [
+    assert [s.sm.entry_text(t) for t in s.sm.trace] == [
         "nop", src, "exec: set x, 5 [2]", "exec: set x, 5 [2]", "exec: set x, 5 [2]", "nop"]
-    assert [(t.pc, t.delay) for t in s.trace] == [(0, 0), (1, 0), (1, 0), (1, 1), (1, 2), (2, 0)]
+    assert [(t.pc, t.delay) for t in s.sm.trace] == [(0, 0), (1, 0), (1, 0), (1, 1), (1, 2), (2, 0)]
 
 
-@needs_exec
 def test_delay_on_exec_comes_before_the_supplied_instruction():  # as on an RP2040, unlike its datasheet
     s = make("mov exec, y [2]\nnop", init_y=0xE125)  # set x, 5 [1]
     s.step()
-    assert s.delay_left == 2 and s.active_instruction().text == "mov exec, y [2]"
+    assert s.sm.delay_left == 2 and s.sm.active_instruction().text == "mov exec, y [2]"
     s.run_cycles(5)
-    assert [(s.entry_text(t), t.delay, t.x) for t in s.trace] == [
+    assert [(s.sm.entry_text(t), t.delay, t.x) for t in s.sm.trace] == [
         ("mov exec, y [2]", 0, 0), ("mov exec, y [2]", 1, 0), ("mov exec, y [2]", 2, 0),
         ("exec: set x, 5 [1]", 0, 5), ("exec: set x, 5 [1]", 1, 5), ("nop", 0, 5)]
 
 
-@needs_exec
 def test_exec_applies_side_set_and_output_mapping():
     # .side_set 1 opt: "set pins, 1 side 1" supplied by "out exec, 16 side 0"
     s = make(".side_set 1 opt\nout exec, 16 side 0\nnop", init_osr=0xF801, set_base=3, sideset_base=7)
     s.run_cycles(3)
-    assert [t.pins for t in s.trace] == [0, 0x88, 0x88]
+    assert [t.pins for t in s.sm.trace] == [0, 0x88, 0x88]
 
 
-@needs_exec
 def test_exec_stalls_until_the_supplied_instruction_completes_and_steps_back():
     s = make(".side_set 1\nout exec, 16 side 0\nset x, 1 side 0", init_osr=0x30A0)  # wait 1 pin, 0 side 1
-    s.config.outputs_init = False
+    s.sm.config.outputs_init = False
     s.reset()
     s.run_cycles(4)
-    assert [t.stalled for t in s.trace] == [False, True, True, True]
-    assert s.exec_opcode == 0x30A0 and s.state.program_counter == 1  # still waiting, side-set intact
+    assert [t.stalled for t in s.sm.trace] == [False, True, True, True]
+    assert s.sm.exec_opcode == 0x30A0 and s.sm.state.program_counter == 1  # still waiting, side-set intact
     s.step_back()
     s.step_back()
     s.step_back()
     s.step_back()
-    assert s.clock == 0 and s.exec_opcode is None
-    s.step()
+    assert s.clock == 0 and s.sm.exec_opcode is None
     s.set_input(0, 1)
-    s.run_cycles(2)
-    assert s.state.x_register == 1 and not any(t.stalled for t in s.trace)
+    s.run_cycles(3)
+    assert s.sm.state.x_register == 1 and not any(t.stalled for t in s.sm.trace)
 
 
-@needs_exec
-def test_exec_can_jump_and_halts_on_an_unsupported_instruction():
+def test_exec_can_jump():
     s = make("out exec, 16\nnop\nnop", init_osr=0x0002)
     s.run_cycles(2)
-    assert s.state.program_counter == 2
-    s = make("nop\nout exec, 16", init_osr=0xC000)
-    s.run_cycles(3)
-    assert "IRQ" in s.halted and "supplied by instruction 1: irq set 0" in s.halted
+    assert s.sm.state.program_counter == 2
 
 
-@needs_exec
 def test_breakpoint_waits_for_the_supplied_instruction():
     s = make("out exec, 16\nnop\nnop", init_osr=0xE025)
     assert s.run_cycles(10, breakpoints={1}) == "breakpoint"
-    assert s.clock == 2 and s.state.x_register == 5
+    assert s.clock == 2 and s.sm.state.x_register == 5
 
 
 # -- input delay --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("cfg, late", [
-    ({}, 0), (dict(sync_bypass=1), 0), (dict(input_delay=True), 3),
-    (dict(input_delay=True, sync_bypass=1), 1), (dict(input_delay=True, sync_bypass=2), 3)])
+@pytest.mark.parametrize("cfg, late", [({}, 3), (dict(sync_bypass=1), 1), (dict(sync_bypass=2), 3)])
 @pytest.mark.parametrize("src, done, sooner", [
-    ("mov x, pins", lambda s: s.state.x_register & 1, 0),
-    ("in pins, 1", lambda s: s.state.input_shift_register.contents, 0),
-    ("wait 1 pin, 0\nnop", lambda s: s.state.program_counter == 1, 0),
-    ("wait 1 gpio, 0\nnop", lambda s: s.state.program_counter == 1, 1),
-    ("again: jmp pin, seen\njmp again\nseen: nop", lambda s: s.state.program_counter == 2, 1),
+    ("mov x, pins", lambda s: s.sm.state.x_register & 1, 0),
+    ("in pins, 1", lambda s: s.sm.state.input_shift_register.contents, 0),
+    ("wait 1 pin, 0\nnop", lambda s: s.sm.state.program_counter == 1, 0),
+    ("wait 1 gpio, 0\nnop", lambda s: s.sm.state.program_counter == 1, 1),
+    ("again: jmp pin, seen\njmp again\nseen: nop", lambda s: s.sm.state.program_counter == 2, 1),
 ])
 def test_input_delay_of_outside_signals(src, done, sooner, cfg, late):
     s = make(src, outputs_init=False, **cfg)
@@ -525,40 +515,40 @@ def test_input_delay_of_outside_signals(src, done, sooner, cfg, late):
     s.set_input(0, 1)  # from cycle 10 on
     while not done(s):
         assert s.step() and s.clock < 30
-    assert s.trace[-1].clock == 10 + late - (sooner if "input_delay" in cfg else 0)
-    assert [t.pins & 1 for t in s.trace][9:11] == [0, 1]  # the pin itself is not late
+    assert s.sm.trace[-1].clock == 10 + late - sooner
+    assert [t.pins & 1 for t in s.sm.trace][9:11] == [0, 1]  # the pin itself is not late
 
 
 @pytest.mark.parametrize("cfg, delay", [
-    ({}, 1), (dict(input_delay=True), 4), (dict(input_delay=True, sync_bypass=1), 2)])
+    ({}, 4), (dict(sync_bypass=1), 2)])
 @pytest.mark.parametrize("cycles", [0, 1, 2, 3, 6])
 def test_input_delay_of_own_outputs(cycles, cfg, delay):
     s = make(f"set pins, 1 [{cycles}]\n" + "mov x, pins\n" * 8, **cfg)
-    while not s.state.x_register:
+    while not s.sm.state.x_register:
         assert s.step() and s.clock < 30
-    assert s.trace[-1].clock == max(delay, cycles + 1)
+    assert s.sm.trace[-1].clock == max(delay, cycles + 1)
 
 
-@pytest.mark.parametrize("cfg, delay", [(dict(input_delay=True), 3), (dict(input_delay=True, sync_bypass=1), 1)])
+@pytest.mark.parametrize("cfg, delay", [({}, 3), (dict(sync_bypass=1), 1)])
 def test_wait_gpio_and_jmp_pin_see_own_outputs_a_cycle_sooner(cfg, delay):
     for src in ("set pins, 1\nwait 1 gpio, 0\nnop", "set pins, 1\nagain: jmp pin, seen\njmp again\nseen: nop"):
         s = make(src, **cfg)
-        while s.current_instruction().text != "nop":
+        while s.sm.current_instruction().text != "nop":
             assert s.step() and s.clock < 30
-        assert s.trace[-1].clock == delay
+        assert s.sm.trace[-1].clock == delay
 
 
 def test_input_delay_of_pin_directions_and_stepping_back():
-    s = make("set pindirs, 0\n" + "mov x, pins\n" * 8, input_delay=True)  # low output, high input
+    s = make("set pindirs, 0\n" + "mov x, pins\n" * 8)  # low output, high input
     s.set_input(0, 1)
     s.run_cycles(5)
-    assert s.state.x_register == 1
+    assert s.sm.state.x_register == 1
     for _ in range(2):
         s.step_back()
     s.run_cycles(1)
-    assert s.clock == 4 and s.state.x_register == 0
+    assert s.clock == 4 and s.sm.state.x_register == 0
     s.run_cycles(1)
-    assert s.state.x_register == 1
+    assert s.sm.state.x_register == 1
 
 
 def test_input_delay_shows_in_the_loopback_example():
@@ -567,11 +557,38 @@ def test_input_delay_shows_in_the_loopback_example():
             out pins, 1 side 0 [1]
             in pins, 1 side 1 [1]""", sideset_base=1, shift_osr_right=False, shift_isr_right=False, autopull=True,
                  pull_threshold=8, autopush=True, push_threshold=8, **cfg)
-        s.tx_queue = [0xA5000000, 0]
+        s.sm.tx_queue = [0xA5000000, 0]
         s.run_cycles(80)
-        return s.rx_log[0][1]
-    assert received() == received(input_delay=True, sync_bypass=1) == 0xA5
-    assert received(input_delay=True) == 0xA5 >> 1  # each bit is read one bit late
+        return s.sm.rx_log[0][1]
+    assert received(sync_bypass=1) == 0xA5
+    assert received() == 0xA5 >> 1  # each bit is read one bit late
+
+
+def test_an_input_set_at_the_start_has_always_been_there():
+    s = make("mov x, pins", outputs_init=False)
+    s.set_input(0, 1)
+    s.step()
+    assert s.sm.state.x_register == 1
+
+
+def test_history_and_trace_have_their_own_limits(monkeypatch):
+    monkeypatch.setattr(engine, "MAX_HISTORY", 40)
+    monkeypatch.setattr(engine, "MAX_TRACE", 80)
+    s = make("in x, 32\npush")
+    s.run_cycles(200)
+    assert len(s.history) <= 40 and 40 < len(s.sm.trace) <= 80
+    assert s.trimmed + len(s.sm.trace) == 200 and s.sm.trace[0].clock == s.trimmed
+    n = len(s.history)
+    while s.step_back():
+        n -= 1
+        assert s.sm.trace[-1].clock == s.clock - 1
+    assert n == 0 and s.clock > 0 and s.sm.rx_log[-1][0] <= s.clock
+
+
+def test_input_delay_of_earlier_versions_is_accepted_and_dropped():
+    from pio_sim import simfile
+    setup, problems = simfile.parse({"input_delay": "true", "sync_bypass": "0x3"})
+    assert not problems and simfile.format_header(setup) == "; @sim sync_bypass=0x3"
 
 
 # -- @sim header ------------------------------------------------------------------------- #
@@ -614,25 +631,25 @@ def test_replace_header_leaves_the_rest_of_the_source_alone():
 
 
 def stalls(s):
-    return [t.stalled for t in s.trace]
+    return [t.stalled for t in s.sm.trace]
 
 
 def test_one_instruction_programs_show_stalls():
     s = make("out pins, 8", out_count=8, autopull=True, pull_threshold=8)
     s.run_cycles(3)
     assert stalls(s) == [True] * 3  # nothing to send
-    s.push_tx(0xAB)
+    s.sm.push_tx(0xAB)
     s.run_cycles(2)
-    assert stalls(s)[3:] == [True, False] and s.state.pin_values & 0xFF == 0xAB
-    for src in ("pull block", "wait 1 gpio 3"):
+    assert stalls(s)[3:] == [True, False] and s.sm.state.pin_values & 0xFF == 0xAB
+    for src, late in (("pull block", 0), ("wait 1 gpio 3", 2)):
         s = make(src, outputs_init=False)
         s.run_cycles(2)
-        s.push_tx(1)
+        s.sm.push_tx(1)
         s.set_input(3, 1)
-        s.run_cycles(1)
-        assert stalls(s) == [True, True, False], src
+        s.run_cycles(1 + late)
+        assert stalls(s) == [True] * (2 + late) + [False], src
     s = make("push block")
-    s.auto_drain = False
+    s.sm.auto_drain = False
     s.run_cycles(6)
     assert stalls(s) == [False] * 4 + [True] * 2
 
@@ -640,13 +657,13 @@ def test_one_instruction_programs_show_stalls():
 def test_jumping_to_itself_is_not_a_stall():
     s = make("out pc, 1\nnop", autopull=True, init_osr=0xFFFFFFFE)
     s.run_cycles(1)
-    assert s.state.program_counter == 0 and stalls(s) == [False]
+    assert s.sm.state.program_counter == 0 and stalls(s) == [False]
 
 
 def test_pull_ifempty_and_push_iffull_stall_in_one_instruction_programs():
     s = make("pull ifempty")
     s.run_cycles(2)
-    s.push_tx(7)
+    s.sm.push_tx(7)
     s.run_cycles(2)
     assert stalls(s) == [True, True, False, False]  # waits for data, takes it, then has enough
     s = make("push iffull", init_isr=5)
@@ -658,17 +675,17 @@ def test_instructions_that_can_stall_still_wrap():
     for src in ("push noblock", "pull noblock", "in x, 1", "wait 0 gpio 3"):
         s = make(f"nop\n.wrap_target\nnop\n{src}\n.wrap\nnop", outputs_init=False)
         s.run_cycles(6)
-        assert [t.pc for t in s.trace] == [0, 1, 2, 1, 2, 1], src
+        assert [t.pc for t in s.sm.trace] == [0, 1, 2, 1, 2, 1], src
 
 
 def test_autopull_refills_the_osr_during_a_delay():
     s = make("out x, 8 [3]", autopull=True, pull_threshold=8, init_osr=0x11)
     s.run_cycles(2)  # the OUT empties the OSR, with nothing to refill it, and the delay starts
-    s.push_tx(0x22)
+    s.sm.push_tx(0x22)
     s.run_cycles(1)
-    assert not s.state.transmit_fifo and s.state.output_shift_register.contents == 0x22
+    assert not s.sm.state.transmit_fifo and s.sm.state.output_shift_register.contents == 0x22
     s.run_cycles(2)
-    assert stalls(s) == [False] * 5 and s.state.x_register == 0x22
+    assert stalls(s) == [False] * 5 and s.sm.state.x_register == 0x22
 
 
 def test_stall_conditions_agree_with_the_emulator():
@@ -681,15 +698,15 @@ def test_stall_conditions_agree_with_the_emulator():
             for tx in (0, 2):
                 s = make(f"nop\n{src}\n{src}\nnop", outputs_init=False, autopull=auto, autopush=auto,
                          pull_threshold=8, push_threshold=8)
-                s.auto_drain = False
+                s.sm.auto_drain = False
                 s.set_driver(3, Wave(6))
                 for i in range(tx):
-                    s.push_tx(i)
+                    s.sm.push_tx(i)
                 for _ in range(40):
-                    pc = s.state.program_counter
+                    pc = s.sm.state.program_counter
                     s.step()
-                    stood_still = s.state.program_counter == pc
-                    assert s.trace[-1].stalled == stood_still, (src, auto, tx, s.clock)
+                    stood_still = s.sm.state.program_counter == pc
+                    assert s.sm.trace[-1].stalled == stood_still, (src, auto, tx, s.clock)
                     seen.add((src, stood_still))
     assert {src for src, still in seen if still} >= {"pull", "push", "out x, 8", "in x, 8", "wait 1 gpio 3", "wait 0 pin 3"}
 

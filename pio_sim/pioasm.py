@@ -256,7 +256,7 @@ _JMP_COND_RE = [
 
 _IN_SOURCES = {"pins": 0, "x": 1, "y": 2, "null": 3, "isr": 6, "osr": 7}
 _OUT_DESTS = {"pins": 0, "x": 1, "y": 2, "null": 3, "pindirs": 4, "pc": 5, "isr": 6, "exec": 7}
-_MOV_DESTS = {"pins": 0, "x": 1, "y": 2, "pindirs": 3, "exec": 4, "pc": 5, "isr": 6, "osr": 7}
+_MOV_DESTS = {"pins": 0, "x": 1, "y": 2, "exec": 4, "pc": 5, "isr": 6, "osr": 7}
 _MOV_SRCS = {"pins": 0, "x": 1, "y": 2, "null": 3, "status": 5, "isr": 6, "osr": 7}
 _SET_DESTS = {"pins": 0, "x": 1, "y": 2, "pindirs": 4}
 
@@ -454,12 +454,6 @@ class _Assembler:
                 self.err(0, ".wrap_target is after the last instruction")
             if p.wrap_top < p.wrap_target:
                 self.warn(0, ".wrap is before .wrap_target")
-            if p.wrap_top == 0 and n > 1:
-                self.warn(
-                    0,
-                    "The emulator treats .wrap at instruction 0 as 'end of program'; "
-                    "wrapping may differ from hardware",
-                )
         return AsmResult(p if not any(d.severity == "error" for d in self.diags) else None,
                          sorted(self.diags, key=lambda d: d.line), self.sim)
 
@@ -583,6 +577,8 @@ class _Assembler:
             if not m:
                 raise AsmError("Usage: mov <dest>, [!|~|::]<source>", line)
             dkey = m.group(1).lower()
+            if dkey == "pindirs":
+                raise AsmError("mov pindirs only exists on the RP2350, and the RP2040 is simulated", line)
             if dkey not in _MOV_DESTS:
                 raise AsmError(f"Unknown mov destination '{m.group(1)}'", line)
             sm = re.match(r"^(!|~|::)?\s*(\w+)$", m.group(2).strip())

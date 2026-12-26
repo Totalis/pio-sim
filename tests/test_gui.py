@@ -9,7 +9,7 @@ from PySide6.QtGui import QTextCursor, QTextDocument, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from pio_sim import engine, simfile, theme as T
+from pio_sim import simfile, theme as T
 from pio_sim.engine import Pattern, Wave
 from pio_sim.examples import EXAMPLES
 from pio_sim.main_window import MainWindow
@@ -74,22 +74,22 @@ def test_run_pause_and_speed(win, app):
     wait_until(app, lambda: win.session.clock > 100)
     win._toggle_run()
     assert not win._running and win.session.clock > 100
-    assert win.trace.model_.rowCount() == len(win.session.trace)
+    assert win.trace.model_.rowCount() == len(win.session.sm.trace)
 
 
 def test_breakpoint_stops_run_and_continue_passes_it(win, app):
     win._load_example("Blink (FIFO-controlled)")
-    line = win.session.program.instructions[3].line  # set pins, 1
+    line = win.session.sm.program.instructions[3].line  # set pins, 1
     win.editor.breakpoint_lines.add(line)
     win._breakpoints_changed()
     win.speed.setCurrentIndex(win.speed.count() - 1)
     win._toggle_run()
     wait_until(app, lambda: not win._running)
-    assert win.session.state.program_counter == 3
+    assert win.session.sm.state.program_counter == 3
     c = win.session.clock
     win._toggle_run()  # continue: must execute the bp instruction, then stop again next lap
     wait_until(app, lambda: not win._running)
-    assert win.session.clock > c and win.session.state.program_counter == 3
+    assert win.session.clock > c and win.session.sm.state.program_counter == 3
 
 
 def test_syntax_error_disables_run_and_marks_line(win):
@@ -108,9 +108,9 @@ def test_input_toggle_fifo_push_bit_flip(win):
     assert win.session.input_levels == 1 << 5
     win.tx_entry.setText("0x1F")
     win._push_tx()
-    assert list(win.session.state.transmit_fifo) == [0x1F]
+    assert list(win.session.sm.state.transmit_fifo) == [0x1F]
     win._flip_bit("x", 3)
-    assert win.session.state.x_register == 8
+    assert win.session.sm.state.x_register == 8
 
 
 def test_drivers_via_ui_and_stop(win):
@@ -124,7 +124,7 @@ def test_config_change_resets_and_applies(win):
     win._load_example("SPI master (loopback)")
     win._step_once()
     win.config.autopush.setChecked(False)
-    assert win.session.config.autopush is False and len(win.session.trace) == 0
+    assert win.session.sm.config.autopush is False and len(win.session.sm.trace) == 0
 
 
 def test_save_roundtrips_sim_header(win, tmp_path):
@@ -137,7 +137,7 @@ def test_save_roundtrips_sim_header(win, tmp_path):
     win._load_source(text)
     d = win.session.drivers[0]
     assert isinstance(d, Pattern) and d.bits == "0100000101" and d.start == 20
-    assert win.session.config.autopush and win.session.config.push_threshold == 8
+    assert win.session.sm.config.autopush and win.session.sm.config.push_threshold == 8
     assert text.count("@sim") == text.count("; @sim")
 
 
@@ -157,7 +157,7 @@ def test_vcd_and_csv_export(win, tmp_path, monkeypatch):
 
 def test_gutter_shows_instruction_addresses(win):
     win._load_example("Blink (FIFO-controlled)")
-    prog = win.session.program
+    prog = win.session.sm.program
     assert win.editor.addr_map == {i.line: i.addr for i in prog.instructions}
     assert len(set(win.editor.addr_map.values())) == len(prog)
     win.editor.grab()  # paints the gutter without error
@@ -168,9 +168,9 @@ def test_input_toggle_updates_pin_grid_hint_and_waveform_without_stepping(win, a
     win.config.outputs_init.setChecked(False)
     win._refresh()
     assert "not met" in win.hint_lbl.text()
-    clock0, steps0 = win.session.clock, len(win.session.trace)
+    clock0, steps0 = win.session.clock, len(win.session.sm.trace)
     win._toggle_input(3)
-    assert (win.session.clock, len(win.session.trace)) == (clock0, steps0)  # nothing executed
+    assert (win.session.clock, len(win.session.sm.trace)) == (clock0, steps0)  # nothing executed
     assert win.pins.values >> 3 & 1 == 1                                    # grid already shows it
     assert "satisfied" in win.hint_lbl.text()
     assert 3 in win.wave.shown_pins()                                        # row appears at once
@@ -188,11 +188,10 @@ def test_pin_roles_wrap_past_gpio31(win):
     assert win.pins.values == 0xC0000001
 
 
-@pytest.mark.skipif(not engine.HAS_EXEC, reason="this pioemu has no EXEC")
 def test_exec_is_shown_against_the_line_that_supplied_it(win):
     win._load_source("nop\nout exec, 16\nnop\n")
     win.config.autopull.setChecked(True)
-    win.session.push_tx(0xE225)  # set x, 5 [2]
+    win.session.sm.push_tx(0xE225)  # set x, 5 [2]
     win._step_once()
     win._step_once()
     assert "exec from 1" in win.next_lbl.text() and "set x, 5 [2]" in win.next_lbl.text()
@@ -210,7 +209,7 @@ def test_in_base_setting_moves_the_pins_in_the_hint(win):
     win.config.outputs_init.setChecked(False)
     win.config.in_base.setValue(30)
     win._toggle_input(30); win._toggle_input(0)
-    assert win.session.config.in_base == 30
+    assert win.session.sm.config.in_base == 30
     assert "GPIO0…GPIO30" in win.hint_lbl.text() and "0b101" in win.hint_lbl.text()
     win._load_source("; @sim in_base=30\nwait 1 pin, 2\n")
     assert win.config.in_base.value() == 30
@@ -221,11 +220,10 @@ def test_in_base_setting_moves_the_pins_in_the_hint(win):
     assert "GPIO29…GPIO30" in win.hint_lbl.text()
 
 
-def test_input_delay_setting(win):
+def test_input_delay_and_bypass_setting(win):
     c = win.config
-    assert not c.input_delay.isChecked() and not c.sync_bypass.isEnabled()
-    win._load_source("; @sim outputs_init=false input_delay=true sync_bypass=0xF1\nmov x, pins\n")
-    assert c.input_delay.isChecked() and c.sync_bypass.isEnabled() and c.sync_bypass.text() == "0, 4-7"
+    win._load_source("; @sim outputs_init=false sync_bypass=0xF1\nmov x, pins\n")
+    assert c.sync_bypass.text() == "0, 4-7"
     win._step_once(); win._step_once()
     win._toggle_input(1)
     assert "0x00000000" in win.hint_lbl.text() and "input delay" in win.hint_lbl.text()
@@ -234,21 +232,20 @@ def test_input_delay_setting(win):
     assert "0x00000002" in win.hint_lbl.text() and "input delay" not in win.hint_lbl.text()
     c.sync_bypass.selectAll()
     QTest.keyClicks(c.sync_bypass, "1, 30-31")
-    assert win.session.config.sync_bypass == 0xC0000002
+    assert win.session.sm.config.sync_bypass == 0xC0000002
     QTest.keyClicks(c.sync_bypass, ", 99")  # not a pin: keeps the last good value
-    assert win.session.config.sync_bypass & 0xC0000002 == 0xC0000002
+    assert win.session.sm.config.sync_bypass & 0xC0000002 == 0xC0000002
     QTest.keyClick(c.sync_bypass, Qt.Key_Return)
     assert "99" not in c.sync_bypass.text()
 
 
-def test_input_delay_settings_are_saved(win):
+def test_sync_bypass_is_saved(win):
     win._load_source("mov x, pins\n")
-    win.config.input_delay.setChecked(True)
     win.config.sync_bypass.setMask(0x3)
     win.config.changed.emit()
     setup = simfile.SimSetup()
-    setup.config = win.session.config
-    assert "input_delay=true sync_bypass=0x3" in simfile.format_header(setup)
+    setup.config = win.session.sm.config
+    assert "@sim sync_bypass=0x3" in simfile.format_header(setup)
 
 
 @pytest.mark.parametrize("text, mask", [("", 0), ("0", 1), ("0, 4-7", 0xF1), ("31", 1 << 31), ("0-31", 0xFFFFFFFF)])
@@ -262,36 +259,50 @@ def test_bad_pin_lists(text):
         parse_pins(text)
 
 
+def test_waiting_for_an_irq_flag_stays_on_its_line(win):
+    win._load_source("irq wait 1\nset x, 1\n")
+    for _ in range(3):
+        win._step_once()
+    assert "irq wait 1" in win.next_lbl.text() and "PC 0" in win.next_lbl.text()
+    assert "STALLED" in win.status_chip.text() and win.editor.exec_line == 1
+
+
+def test_loopback_example_receives_what_it_sends(win):
+    win._load_example("SPI master (loopback)")
+    win.session.run_cycles(80)
+    assert [v for _, v in win.session.sm.rx_log] == [0xA5, 0x3C]
+
+
 def test_delay_state_chip_and_marker(win):
     win._load_source("set pins, 1 [3]\nnop\n")
     win._step_once()
     assert "DELAY 0/3" in win.status_chip.text() and win.editor.exec_delay
     assert "delaying after" in win.next_lbl.text()
-    assert win.editor.exec_line == win.session.program.instructions[0].line   # marker stays on the delaying line
+    assert win.editor.exec_line == win.session.sm.program.instructions[0].line   # marker stays on the delaying line
     win._step_once(); win._step_once(); win._step_once()
     assert "DELAY" not in win.status_chip.text() and not win.editor.exec_delay
-    assert win.editor.exec_line == win.session.program.instructions[1].line
+    assert win.editor.exec_line == win.session.sm.program.instructions[1].line
 
 
 def test_breakpoint_not_hit_during_previous_instructions_delay(win, app):
     win._load_source("nop [4]\nnop\nnop\n")
-    win.editor.breakpoint_lines.add(win.session.program.instructions[1].line)
+    win.editor.breakpoint_lines.add(win.session.sm.program.instructions[1].line)
     win._breakpoints_changed()
     win.speed.setCurrentIndex(win.speed.count() - 1)
     win._toggle_run()
     wait_until(app, lambda: not win._running)
-    assert win.session.state.program_counter == 1 and win.session.delay_left == 0   # stopped after the delay finished
+    assert win.session.sm.state.program_counter == 1 and win.session.sm.delay_left == 0   # stopped after the delay finished
     assert win.session.clock == 5
 
 
 def test_step_instruction_runs_through_delay(win):
     win._load_source("set pins, 1 [3]\nnop [2]\nnop\n")
     win._step_instruction()
-    assert win.session.clock == 4 and win.session.delay_left == 0 and win.session.state.program_counter == 1
+    assert win.session.clock == 4 and win.session.sm.delay_left == 0 and win.session.sm.state.program_counter == 1
     win._step_once()                      # mid-delay of instruction 1
-    assert win.session.delay_left == 2
+    assert win.session.sm.delay_left == 2
     win._step_instruction()               # finishes that delay AND runs the next instruction
-    assert win.session.clock == 8 and win.session.state.program_counter == 0
+    assert win.session.clock == 8 and win.session.sm.state.program_counter == 0
 
 
 def test_pc_row_paints_delay_box_with_instruction_number(win):
@@ -323,10 +334,10 @@ def test_file_with_a_syntax_error_still_loads_and_keeps_its_own_settings(win, tm
     src = "; @sim out_base=5 out_count=8 tx=[0xCAFE]\n.program mine\n    out pins, 8\n    bogus\n"
     path = tmp_path / "mine.pio"
     open_file(win, monkeypatch, path, src)
-    assert not win._last_res.ok and len(win.session.program) == 0
-    assert win.session.config.out_base == 5 and win.session.tx_queue == [0xCAFE]
+    assert not win._last_res.ok and len(win.session.sm.program) == 0
+    assert win.session.sm.config.out_base == 5 and win.session.sm.tx_queue == [0xCAFE]
     edit(win, src.replace("bogus", "nop"))
-    assert win._last_res.ok and len(win.session.program) == 2
+    assert win._last_res.ok and len(win.session.sm.program) == 2
     win._save()
     saved = path.read_text(encoding="utf-8")
     assert "out_base=5 out_count=8" in saved and "tx=[0xCAFE]" in saved and "autopull" not in saved
@@ -335,7 +346,7 @@ def test_file_with_a_syntax_error_still_loads_and_keeps_its_own_settings(win, tm
 def test_editing_sim_lines_takes_effect_and_survives_save(win, tmp_path):
     win._load_example("Blink (FIFO-controlled)")
     edit(win, win.editor.toPlainText().replace("tx=[4]", "tx=[9, 2] out_base=3"))
-    assert win.session.tx_queue == [9, 2] and win.session.config.out_base == 3
+    assert win.session.sm.tx_queue == [9, 2] and win.session.sm.config.out_base == 3
     assert win.tx_queue_edit.text() == "0x9, 0x2" and win.config.out_base.value() == 3
     win.path = str(tmp_path / "b.pio")
     win._save()
@@ -346,7 +357,7 @@ def test_editing_one_sim_value_keeps_settings_changed_in_the_ui(win):
     win._load_example("Blink (FIFO-controlled)")
     win.config.jmp_pin.setValue(7)
     edit(win, win.editor.toPlainText().replace("tx=[4]", "tx=[5]"))
-    assert win.session.config.jmp_pin == 7 and win.session.tx_queue == [5]
+    assert win.session.sm.config.jmp_pin == 7 and win.session.sm.tx_queue == [5]
 
 
 def test_saving_straight_after_a_sim_edit_does_not_lose_it(win, tmp_path):
@@ -409,7 +420,7 @@ def set_bp(win, line):
 
 
 def bp_instructions(win):
-    return [win.session.program.instructions[a].text for a in sorted(win._bp_addrs)]
+    return [win.session.sm.program.instructions[a].text for a in sorted(win._bp_addrs)]
 
 
 def type_at(win, pos, text, remove=0):
@@ -430,19 +441,19 @@ def test_breakpoint_on_a_stalled_instruction_stops_once(win, app):
     win._toggle_run()
     wait_until(app, lambda: not win._running or win.session.clock > 5)
     assert win._running  # continuing waits out the stall
-    win.session.push_tx(1)
-    wait_until(app, lambda: win.session.state.x_register == 5)
+    win.session.sm.push_tx(1)
+    wait_until(app, lambda: win.session.sm.state.x_register == 5)
     win._stop()
 
 
 def test_breakpoint_stops_again_when_a_stalling_instruction_is_reached_again(win, app):
     win._load_source("pull block\nnop\n")
     set_bp(win, 1)
-    win.session.push_tx(1)
+    win.session.sm.push_tx(1)
     win.speed.setCurrentIndex(win.speed.count() - 1)
     win._toggle_run()
     wait_until(app, lambda: not win._running)
-    assert win.session.clock == 2 and win.session.state.program_counter == 0
+    assert win.session.clock == 2 and win.session.sm.state.program_counter == 0
 
 
 def test_breakpoint_follows_its_line_as_the_source_is_edited(win):
@@ -499,12 +510,12 @@ def test_waveform_history_does_not_change_when_the_pin_changes_direction(win):
     for _ in range(19):
         win._step_once()
     s = win.session
-    assert not s.state.pin_directions & 1  # an input now, but it was an output that pulsed high
+    assert not s.sm.state.pin_directions & 1  # an input now, but it was an output that pulsed high
     expected = [(1, 13, [(0, 0), (1, 1), (7, 0)]), (0, 19, [(13, 0)])]
-    assert runs(s, 0, 0, len(s.trace)) == expected
+    assert runs(s, 0, 0, len(s.sm.trace)) == expected
     win._step_once()  # back to output
-    assert s.state.pin_directions & 1
-    assert runs(s, 0, 0, len(s.trace))[:2] == expected
+    assert s.sm.state.pin_directions & 1
+    assert runs(s, 0, 0, len(s.sm.trace))[:2] == expected
     win.wave.canvas.grab()
 
 
@@ -526,9 +537,9 @@ def test_breakpoint_in_a_one_instruction_program_stops_once_per_stall(win, app):
     win._toggle_run()
     wait_until(app, lambda: not win._running or win.session.clock > 5)
     assert win._running  # waiting out the stall
-    win.session.push_tx(1)
+    win.session.sm.push_tx(1)
     wait_until(app, lambda: not win._running)
-    assert not win.session.trace[-1].stalled  # wrapped round to it again
+    assert not win.session.sm.trace[-1].stalled  # wrapped round to it again
     assert "STALLED" not in win.status_chip.text()
 
 
@@ -598,7 +609,7 @@ def test_wheel_over_a_config_field_does_not_change_it(win):
 def test_initial_registers_keep_all_32_bits(win):
     win._load_source("; @sim init_x=0xFFFFFFFF init_y=0x80000000 init_isr=0xDEADBEEF\nnop\n")
     win.config.jmp_pin.setValue(3)
-    c = win.session.config
+    c = win.session.sm.config
     assert (c.init_x, c.init_y, c.init_isr) == (0xFFFFFFFF, 0x80000000, 0xDEADBEEF)
     assert win.config.init_x.text() == "4294967295"
 
@@ -609,7 +620,7 @@ def test_initial_registers_accept_hex_and_decimal(win):
         field.selectAll()
         QTest.keyClicks(field, typed)  # an overflowing digit is refused as it is typed
         QTest.keyClick(field, Qt.Key_Return)
-        assert win.session.config.init_x == value, typed
+        assert win.session.sm.config.init_x == value, typed
 
 
 def test_instruction_text_containing_angle_brackets_is_shown_in_full(win):
@@ -627,14 +638,14 @@ def test_rx_log_shows_only_the_newest_words(win):
     win._load_source("in x, 8\npush noblock\n")
     win.session.run_cycles(2 * (RX_LOG_ROWS + 50))
     win._refresh()
-    assert win.rx_list.count() == RX_LOG_ROWS and len(win.session.rx_log) == RX_LOG_ROWS + 50
+    assert win.rx_list.count() == RX_LOG_ROWS and len(win.session.sm.rx_log) == RX_LOG_ROWS + 50
     assert win.rx_list.item(RX_LOG_ROWS - 1).text().startswith(f"clk {win.session.clock}")
     win.session.run_cycles(20)
     win._refresh()
     assert win.rx_list.count() == RX_LOG_ROWS
     for _ in range(4):
         win._step_back()
-    assert win.rx_list.item(win.rx_list.count() - 1).text().startswith(f"clk {win.session.rx_log[-1][0]}")
+    assert win.rx_list.item(win.rx_list.count() - 1).text().startswith(f"clk {win.session.sm.rx_log[-1][0]}")
 
 
 def test_waveform_scrolls_vertically_when_the_pins_do_not_fit(win, app):
