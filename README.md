@@ -43,3 +43,7 @@ them up; change the setup in the window and *Save* writes it back to them.
 `pioasm.py` assembler · `engine.py` session around a `pioemu.PioBlock` (history, inputs, trace) · `simfile.py` `@sim` headers ·
 `editor.py` `widgets.py` `waveform.py` `tables.py` `dialogs.py` `main_window.py` UI · `tests/` (`pytest`) ·
 `pico-test/` comparison with a real Pico ([how to run it](pico-test/README.md)).
+
+## Licence
+Copyright 2026 Greg Duckworth. Licensed under the [Apache License 2.0](LICENSE). Most of the built-in examples are adapted from
+Raspberry Pi's `pico-examples`, which is under the BSD 3-Clause licence: see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).

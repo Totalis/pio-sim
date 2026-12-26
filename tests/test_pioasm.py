@@ -2,6 +2,7 @@ import pytest
 
 from pio_sim.pioasm import assemble, disassemble, evaluate
 
+# Adapted from Raspberry Pi's pico-examples (BSD-3-Clause), see THIRD-PARTY-NOTICES
 BLINK = """
 .program blink
     pull block

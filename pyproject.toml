@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "pio-sim"
 version = "0.1.0"
 description = "Desktop PIO (RP2040) simulator front end for rp2040-pio-emulator"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD-PARTY-NOTICES"]
 requires-python = ">=3.11"
 dependencies = ["PySide6-Essentials>=6.6", "rp2040-pio-emulator @ git+https://github.com/Totalis/rp2040-pio-emulator@all-fixes"]
 

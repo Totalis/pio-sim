@@ -1,4 +1,8 @@
-"""Built-in example programs. Each carries its own ``; @sim`` setup header."""
+"""Built-in example programs. Each carries its own ``; @sim`` setup header.
+
+All but the square wave are adapted from Raspberry Pi's pico-examples:
+Copyright (c) 2020 Raspberry Pi (Trading) Ltd., BSD-3-Clause. See THIRD-PARTY-NOTICES.
+"""
 
 EXAMPLES = {}
 
