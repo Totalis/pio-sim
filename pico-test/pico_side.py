@@ -135,11 +135,12 @@ def _slow(buf: ptr32, inputs: ptr32, acts: ptr32, prm: ptr32):
     pio = ptr32(prm[0]); sio = ptr32(prm[1]); tim = ptr32(prm[2])
     n = prm[3]; first = prm[4]; period = prm[5]; ctrl = prm[6]
     t0 = 0
+    base = 0
     i = 0
     k = 0
     while True:
         if i > 0:
-            target = first + (i - 1) * period
+            target = first + (i - 1 - base) * period
             while (tim[0] - t0) < target:
                 pass
         buf[k] = pio[53] | (pio[59] << 8) | (pio[65] << 16) | (pio[71] << 24)
@@ -157,12 +158,15 @@ def _slow(buf: ptr32, inputs: ptr32, acts: ptr32, prm: ptr32):
             pio[4 + sm] = acts[2 * i + 1]
         if a & 2:
             buf[k + 6] = pio[8 + sm]
-        if a >> 8:
+        if (a >> 8) & 0xFFFF:
             pio[12] = (a >> 8) & 255
-            pio[13] = a >> 16
-        if i == 0:
+            pio[13] = (a >> 16) & 255
+        if a & 16:
+            pio[0] = (a >> 24) & 255
+        if i == 0 or a & 32:  # start all of them in step
             t0 = tim[0]
             pio[0] = ctrl
+            base = i
         i += 1
         k += 7
     pio[0] = 0

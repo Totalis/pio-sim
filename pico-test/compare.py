@@ -313,6 +313,7 @@ def multi_case(seed, cycles=48):
         directions = st[0].pin_directions
         return [pcs, levels, latch & CHIP_PINS, directions & CHIP_PINS, latch & directions & USABLE & ~stim_mask, s.irq_flags]
 
+    controlled = r.random() < 0.5  # stop, start and restart them on the way
     inputs, acts, level = [], [], 0
     for i in range(cycles):
         supplied = [m.exec_opcode for m in s.machines if m.exec_opcode is not None]
@@ -337,6 +338,18 @@ def multi_case(seed, cycles=48):
             for n in range(8):
                 if flags >> n & 1:
                     s.set_irq_flag(n, on)
+        if controlled and i and r.random() < 0.05:
+            s.start_all()
+            act[0] |= 32
+        elif controlled and i and r.random() < 0.15:
+            enabled = restarted = 0
+            for x in s.machines:
+                x.set_running(r.random() < 0.7)
+                enabled |= x.enabled << x.number
+                if r.random() < 0.25:
+                    x.restart()
+                    restarted |= 1 << x.number
+            act[0] |= 16 | (enabled | restarted << 4) << 24
         ins = m.active_instruction()
         settle(s)
         if not slow_step(s):

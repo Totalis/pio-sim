@@ -396,6 +396,17 @@ class MainWindow(QMainWindow):
         self.a_reset = act("Reset", self._reset, "Ctrl+R", "Reset the simulation")
         self.a_runfor = act("Run for N cycles…", self._run_for, "Ctrl+Shift+R")
         self.a_bp = act("Toggle breakpoint on line", self._toggle_bp_at_cursor, "F9")
+        self.a_start_all = act("Start all in step", self._start_all, None,
+                               "Like pio_enable_sm_mask_in_sync(): also starts the clock dividers anew, "
+                               "so that state machines with the same divider run in the same cycles")
+        self.a_stop_all = act("Stop all", self._stop_all, None, "Like pio_set_sm_mask_enabled()")
+        self.a_restart_all = act("Restart all", self._restart_all, None,
+                                 "Like pio_restart_sm_mask(): see Restart SM. PC, X and Y stay as they are")
+        self.all_actions = (self.a_start_all, self.a_stop_all, self.a_restart_all)
+        all_menu = QMenu(self)
+        all_menu.setToolTipsVisible(True)
+        all_menu.addActions(self.all_actions)
+        self.machine_bar.all_button.setMenu(all_menu)
         self.a_open = act("Open…", self._open, "Ctrl+O")
         self.a_save = act("Save", self._save, "Ctrl+S")
         self.a_saveas = act("Save as…", lambda: self._save(as_new=True), "Ctrl+Shift+S")
@@ -454,6 +465,8 @@ class MainWindow(QMainWindow):
         rm = menu.addMenu("&Run")
         for a in (self.a_run, self.a_step, self.a_stepi, self.a_back, self.a_reset, self.a_runfor):
             rm.addAction(a)
+        rm.addSeparator()
+        rm.addActions(self.all_actions)
         rm.addSeparator()
         rm.addAction(self.a_bp)
         hm = menu.addMenu("&Help")
@@ -681,7 +694,7 @@ class MainWindow(QMainWindow):
         return f"SM{m.number}: " if len(self.session.machines) > 1 else ""
 
     def _set_controls_enabled(self, ok: bool):
-        for a in (self.a_run, self.a_step, self.a_stepi, self.a_back, self.a_runfor):
+        for a in (self.a_run, self.a_step, self.a_stepi, self.a_back, self.a_runfor, *self.all_actions):
             a.setEnabled(ok)
         for w in (self.b_enable, self.b_restart, self.b_exec, self.exec_entry):
             w.setEnabled(ok)
@@ -865,6 +878,21 @@ class MainWindow(QMainWindow):
         self.status_msg.setText("Restarted: the state machine is idle for the next cycle")
         self._refresh()
 
+    def _start_all(self):
+        self.session.start_all()
+        self.status_msg.setText(f"All state machines run in step from clock {self.session.clock + 1} on")
+        self._refresh()
+
+    def _stop_all(self):
+        self.session.stop_all()
+        self.status_msg.setText("Stopped all state machines")
+        self._refresh()
+
+    def _restart_all(self):
+        self.session.restart_all()
+        self.status_msg.setText("Restarted: all state machines are idle for the next cycle")
+        self._refresh()
+
     def _execute(self):
         try:
             opcode = assemble_instruction(self.exec_entry.text(), self.session.sm.program)
@@ -1039,17 +1067,8 @@ class MainWindow(QMainWindow):
     def _export_csv(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export trace", "trace.csv", "CSV (*.csv)")
         if path:
-            s = self.session
-            lines = ["clock,cycles,pc,instruction,x,y,gpio,stalled,irq,idle\n"]
-            for e in s.sm.trace:
-                text = s.sm.entry_text(e).replace('"', "'")
-                lines.append(
-                    f'{e.clock},{e.cycles},{e.pc},"{text}",{e.x},{e.y},0x{e.pins:08X},{int(e.stalled)},'
-                    f"0x{e.irq:02X},{e.idle}\n"
-                )
-            if self._write_export(path, "".join(lines)):
-                which = f" (SM{s.selected} only)" if len(s.machines) > 1 else ""
-                self.status_msg.setText(f"Wrote {path}{which}")
+            if self._write_export(path, self.session.to_csv()):
+                self.status_msg.setText(f"Wrote {path}")
 
     def _write_export(self, path: str, text: str) -> bool:
         try:

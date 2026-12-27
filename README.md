@@ -21,7 +21,8 @@ FIFOs, GPIO pins and a logic-analyser style waveform.
 - **State machine control**: *Stop SM* / *Start SM*, *Restart SM* and *Execute* do what `pio_sm_set_enabled()`, `pio_sm_restart()` and `pio_sm_exec()` do. An instruction to execute can use the program's labels and defines, and runs even when the state machine is stopped. *Restart SM* keeps PC, X and Y; use *Reset* to start over.
 - **Settings**: pin mapping, shift registers, clock divider, joined FIFOs, `mov` from `status`, `OUT_STICKY`, `INLINE_OUT_EN` and input synchronizers. Changing one applies from the current cycle on, without a reset; only the start-up settings wait for the next reset.
 - **Waveform** (pan/zoom/follow, Shift+wheel to scroll the pins, PC row showing stalls), **execution trace**, **assembled listing**; export **VCD** (GTKWave/PulseView) and CSV.
-- **Examples**: blink, side-set square wave, WS2812, UART TX/RX, SPI loopback, PWM.
+- **Several state machines**: up to four at once, which share the pins, the IRQ flags and the instruction memory.
+- **Examples**: blink, side-set square wave, WS2812, UART TX/RX, SPI loopback, PWM; with two state machines, a UART that receives what it sends and a ping-pong with IRQ flags.
 
 ## Simulator setup lives in the file
 Pin mapping, shift/autopush options, TX words and input drivers are stored in `; @sim` comment lines at the top of a `.pio`
@@ -41,15 +42,21 @@ state machine, from 1 to 3, and has its settings and TX words:
   program. An unused one shows *＋*, and adds it with a program of your choice. *Program* and *Remove* are in the *Machine* card.
   *Save* writes these changes to the file.
 - *Step instr*, *Stop SM*, *Restart SM* and *Execute* act on the one that is shown. Breakpoints stop the run when any of them gets there.
+- *All ▾* beside the buttons (also in the *Run* menu) acts on all of them in the same cycle: *Start all in step*, like
+  `pio_enable_sm_mask_in_sync()`, also starts their clock dividers anew, so those with the same divider run in the same cycles.
+  After a *Reset* they are in step too.
 - The editor highlights the line of the one that is shown, and marks where each of them is with its number beside the address. The
   waveform has a PC row for each.
 - `inputs`, `driveN` and `sync_bypass` are for all state machines, so they go on lines without `sm=`.
 - The programs in use are loaded in the order of the file from address 0, or at their `.origin`. Together they have to fit in
   32 instructions. The PC is the address in memory, and `start_pc` counts from the start of the program. The Pico SDK loads
   programs at the end of memory instead, unless they have an `.origin`.
+- The VCD export has the plotted pins, the IRQ flags and the PC of each state machine. The CSV export has a line for each
+  state machine and clock cycle, with its number in the column `sm`.
 - Errors in a program that no state machine runs are shown as warnings.
 
 ## Conventions and limits
+- One of the two PIO blocks of the RP2040 is simulated, without DMA.
 - Every clock cycle is its own step: an instruction takes one cycle and each `[delay]` cycle after it is shown separately (status chip `DELAY k/n`, dashed `delay [n]` box in the PC row).
 - A pin written by an instruction changes at the start of that instruction's cycle and holds through its delay.
 - *Step cycle* is one cycle of the system clock. With a clock divider, *Step instr* runs up to the next instruction, and the trace counts the skipped cycles as part of the row before them. The divider is rounded to 1/256, as in the hardware.

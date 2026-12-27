@@ -1,6 +1,6 @@
 """Built-in example programs. Each carries its own ``; @sim`` setup header.
 
-All but the square wave are adapted from Raspberry Pi's pico-examples:
+All but the square wave and the ping-pong are adapted from Raspberry Pi's pico-examples:
 Copyright (c) 2020 Raspberry Pi (Trading) Ltd., BSD-3-Clause. See THIRD-PARTY-NOTICES.
 """
 
@@ -137,6 +137,56 @@ noset:
     nop                    ; dummy cycle keeps both paths the same length
 skip:
     jmp y-- countloop      ; loop until Y hits 0, then fetch a new duty
+""",
+)
+
+example(
+    "UART loopback (two state machines)",
+    """
+; @sim out_count=1 sideset_base=0 tx=[0x55, 0x41]
+; @sim sm=1 program=uart_rx_mini outputs_init=false autopush=true push_threshold=8
+; State machine 0 sends bytes on GPIO0, and state machine 1 receives them from the
+; same pin. Choose SM1 above the cards to see its log of received words: each byte is
+; in the top 8 bits. The waveform shows how it samples in the middle of each bit.
+.program uart_tx
+.side_set 1 opt
+    pull       side 1 [7]   ; assert stop bit, or stall with the line idle
+    set x, 7   side 0 [7]   ; preload bit counter, assert start bit for 8 cycles
+bitloop:                    ; runs 8 times
+    out pins, 1             ; shift 1 bit from OSR to the OUT pin
+    jmp x-- bitloop   [6]   ; each loop iteration is 8 cycles
+
+.program uart_rx_mini
+    wait 1 pin 0            ; the line is low until the transmitter has started
+.wrap_target
+    wait 0 pin 0            ; wait for the start bit
+    set x, 7 [10]           ; preload bit counter, delay to the middle of bit 0
+bitloop:                    ; loop 8 times
+    in pins, 1              ; sample data
+    jmp x-- bitloop [6]     ; each iteration is 8 cycles
+.wrap
+""",
+)
+
+example(
+    "Ping-pong (IRQ flags)",
+    """
+; @sim set_base=0
+; @sim sm=1 program=pong set_base=1
+; Two state machines take turns: each makes a pulse on its own pin, sets an IRQ flag
+; for the other and waits for the answer. 'wait 1 irq' also clears the flag.
+; Flags 4 to 7 are only for state machines; 0 to 3 can interrupt the processor too.
+.program ping
+    set pins, 1 [3]     ; a pulse of 4 cycles on GPIO0
+    set pins, 0
+    irq set 4           ; your turn
+    wait 1 irq 5        ; until the other one is done
+
+.program pong
+    wait 1 irq 4
+    set pins, 1 [7]     ; a pulse of 8 cycles on GPIO1
+    set pins, 0
+    irq set 5
 """,
 )
 

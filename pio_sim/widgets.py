@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -69,6 +70,12 @@ class MachineBar(QFrame):
             b.clicked.connect(lambda _=False, n=n: self._clicked(n))
             lay.addWidget(b, 1)
             self.buttons.append(b)
+        self.all_button = QToolButton()
+        self.all_button.setText("All ▾")
+        self.all_button.setToolTip("Start, stop or restart all of the state machines at once")
+        self.all_button.setPopupMode(QToolButton.InstantPopup)
+        self.all_button.hide()
+        lay.addWidget(self.all_button)
 
     def _clicked(self, n: int):
         if self._used[n]:
@@ -79,6 +86,7 @@ class MachineBar(QFrame):
 
     def set_machines(self, texts: Dict[int, Tuple[str, str]], selected: int):
         """(name, what it is doing) of each state machine in use, by number."""
+        self.all_button.setVisible(len(texts) > 1)
         for n, b in enumerate(self.buttons):
             used = n in texts
             if used != self._used[n]:

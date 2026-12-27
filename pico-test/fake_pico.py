@@ -57,6 +57,11 @@ class StateMachine:
             self.write(*self.sticky)
         self.fresh = False
 
+    def restart(self):
+        self.isr = self.isrc = self.delay = 0
+        self.osrc = 32
+        self.latch = self.waiting = self.sticky = None
+
     def refill(self):
         if self.autopull and self.osrc >= self.pull_at and self.tx:
             self.osr, self.osrc = self.tx.popleft(), 0
@@ -235,6 +240,7 @@ class Hardware:
         self.irq_set = self.irq_clear = 0
         self.sms = [StateMachine(self, n) for n in range(4)]
         self.past = None
+        self.period = 0  # of the fastest clock divider, 0 until it starts
 
     def pads(self, out, oe):
         level = 0
@@ -255,17 +261,18 @@ class Hardware:
         return self.pads(*late) & ~self.bypass | self.pads(*early) & self.bypass
 
     def advance(self):
-        running = [sm for sm in self.sms if self.enabled >> sm.n & 1]
-        while running and self.now >= self.next_tick:
+        while self.period and self.now >= self.next_tick:
+            for sm in self.sms:  # the cycles that the clock divider skips do this too, and those stopped (measured)
+                sm.finish_writes()
             self.before = self.out, self.oe  # what all of them see
-            for sm in running:
-                if self.ticks % sm.every == 0:
+            for sm in self.sms:
+                if self.enabled >> sm.n & 1 and self.ticks % sm.every == 0:
                     sm.tick()
                 else:
                     sm.finish_writes()
             self.irq = self.irq & ~self.irq_clear | self.irq_set  # setting a flag wins
             self.irq_set = self.irq_clear = 0
-            for sm in running:  # the cycles that the clock divider skips do this too (measured)
+            for sm in self.sms:
                 sm.finish_writes()
                 sm.end_wait()
             self.ticks += 1
@@ -327,9 +334,12 @@ class Hardware:
                 setattr(sm, {0: "clkdiv", 4: "execctrl", 8: "shiftctrl", 20: "pinctrl"}[reg], v)
         elif o == 0:
             self.enabled = v & 15
+            for sm in self.sms:
+                if v >> 4 + sm.n & 1:
+                    sm.restart()
             if self.enabled and self.dma:
                 self.run_fast()
-            elif self.enabled:
+            elif self.enabled and v >> 8:
                 dividers = [sm.clkdiv >> 16 for sm in self.sms if v >> sm.n & 1]
                 self.period = min(dividers) / 125
                 for sm in self.sms:

@@ -276,6 +276,7 @@ def test_vcd_export_contains_changes():
     s.run_cycles(2)
     vcd = s.to_vcd([0])
     assert "$var wire 1 ! GPIO0 $end" in vcd and "1!" in vcd and "0!" in vcd
+    assert "$var wire 5 G SM0_PC $end" in vcd and "\nb1 G\n" in vcd and "$var wire 8 F IRQ $end" in vcd
 
 
 def test_pattern_driver_uart_frame_levels():
@@ -1175,3 +1176,65 @@ def test_a_setting_changed_in_a_run_is_for_one_state_machine():
     b.configure(replace(b.config, set_base=5))
     s.step()
     assert s.block.state.output_values == 1 << 0 | 1 << 5
+
+
+def test_starting_all_puts_them_in_step():
+    s = load("; @sim clock_divider=3\n; @sim sm=1 clock_divider=3\nset x, 1\nset x, 2\n")
+    a, b = s.machines
+    s.run_cycles(1)
+    b.set_running(False)
+    b.configure(replace(b.config, clock_divider=2))
+    s.run_cycles(3)
+    b.configure(replace(b.config, clock_divider=3))
+    s.run_cycles(4)
+    s.start_all()
+    at = s.clock
+    s.run_cycles(10)
+    ran = [[t.clock - at for t in m.trace[at:] if not t.idle] for m in (a, b)]
+    assert ran == [[1, 4, 7], [1, 4, 7]]
+
+
+def test_stopping_and_restarting_all():
+    s = load("; @sim sm=2\nset x, 1 [5]\nset x, 2\n")
+    s.run_cycles(3)
+    s.stop_all()
+    s.run_cycles(2)
+    assert [m.trace[-1].idle for m in s.machines] == ["stopped"] * 2
+    s.restart_all()
+    s.start_all()
+    assert [m.delay_left for m in s.machines] == [0, 0]
+    for _ in range(3):
+        s.step_back()
+    assert [m.enabled for m in s.machines] == [True, True] and [m.delay_left for m in s.machines] == [4, 4]
+
+
+def test_exports_have_every_state_machine():
+    s = load("; @sim sm=2 program=b\n.program a\nirq set 3\nself: jmp self\n.program b\nset x, 5\nset pins, 1\n")
+    s.run_cycles(3)
+    vcd = s.to_vcd([0])
+    assert "SM0_PC" in vcd and "$var wire 5 I SM2_PC $end" in vcd
+    assert vcd.split("#0\n")[1].split("#3")[0].splitlines() == [
+        "0!", "b1000 F", "b0 G", "b10 I", "#1", "1!", "b1 G", "b11 I", "#2", "b10 I"
+    ]
+    lines = s.to_csv().splitlines()
+    assert len(lines) == 7 and lines[0] == "clock,cycles,sm,pc,instruction,x,y,gpio,stalled,irq,idle"
+    assert lines[1] == '0,1,0,0,"irq set 3",0,0,0x00000000,0,0x08,'
+    assert lines[2].startswith('0,1,2,2,"set x, 5",5,')
+
+
+def test_identifiers_in_the_vcd_export_are_unique():
+    s = load("; @sim sm=1\n; @sim sm=2\n; @sim sm=3\nnop\n")
+    ids = [line.split()[3] for line in s.to_vcd().splitlines() if line.startswith("$var")]
+    assert len(ids) == 37 == len(set(ids))
+
+
+def test_examples_with_two_state_machines():
+    from pio_sim.examples import EXAMPLES
+    s = load(EXAMPLES["UART loopback (two state machines)"])
+    s.run_cycles(300)
+    assert [v >> 24 for _, v in s.machines[1].rx_log] == [0x55, 0x41]
+    s = load(EXAMPLES["Ping-pong (IRQ flags)"])
+    s.run_cycles(100)
+    levels = [t.pins & 3 for t in s.sm.trace]
+    turns = [v for i, v in enumerate(levels) if v and (i == 0 or levels[i - 1] != v)]
+    assert turns[:6] == [1, 2, 1, 2, 1, 2] and 3 not in levels

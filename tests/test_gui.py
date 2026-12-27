@@ -1011,3 +1011,22 @@ def test_each_pc_row_draws_its_own_trace(win, monkeypatch):
     monkeypatch.setattr(win.wave.canvas, "_draw_pc", lambda p, trace, *args: drawn.append(trace))
     win.wave.canvas.grab()
     assert [t is m.trace for t, m in zip(drawn[:2], win.session.machines)] == [True, True]
+
+
+def test_controls_for_all_state_machines(win):
+    win._load_source("nop\n")
+    assert win.machine_bar.all_button.isHidden()
+    win._load_source(TWO)
+    assert not win.machine_bar.all_button.isHidden()
+    win._step_once()
+    win.a_stop_all.trigger()
+    assert not any(m.enabled for m in win.session.machines) and win.status_chip.text() == "STOPPED"
+    assert all("stopped" in b.text() for b in win.machine_bar.buttons[:2])
+    win.a_start_all.trigger()
+    assert all(m.enabled for m in win.session.machines) and "from clock 2 on" in win.status_msg.text()
+    win._step_once()
+    win.a_restart_all.trigger()
+    win._step_once()
+    assert [m.trace[-1].idle for m in win.session.machines] == ["restarting"] * 2
+    edit(win, TWO + "bogus\n")
+    assert not win.a_start_all.isEnabled()

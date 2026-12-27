@@ -665,6 +665,24 @@ class Session:
         """Set or clear one of the eight flags, as the host can."""
         (self.block.set_irq_flags if on else self.block.clear_irq_flags)(1 << flag)
 
+    # -- all state machines at once ---------------------------------------- #
+    def start_all(self):
+        """Start those that are stopped, and all of the clock dividers anew, so that they run in step
+        with each other from the cycle after the next. Like pio_enable_sm_mask_in_sync()."""
+        self.block.start()
+        self.block.restart_clock_dividers()
+        self.halted = None
+
+    def stop_all(self):
+        """Like pio_set_sm_mask_enabled() with false."""
+        self.block.stop()
+        self.halted = None
+
+    def restart_all(self):
+        """Like pio_restart_sm_mask(), see Machine.restart()."""
+        self.block.restart()
+        self.halted = None
+
     # -- external inputs -------------------------------------------------- #
     def _latest(self, pin: int):
         ev = self._in_events.get(pin)
@@ -869,25 +887,47 @@ class Session:
 
     # -- export -------------------------------------------------------------- #
     def to_vcd(self, pins: Optional[List[int]] = None) -> str:
+        """The levels of the pins, the IRQ flags, and the PC of each state machine as in the trace."""
         pins = pins if pins is not None else list(range(32))
         ids = {p: chr(33 + i) for i, p in enumerate(pins)}
+        vectors = [("IRQ", 8, chr(70), self.sm.trace, "irq")]
+        vectors += [(f"SM{m.number}_PC", 5, chr(71 + m.number), m.trace, "pc") for m in self.machines]
         lines = [
             "$timescale 1 ns $end",
             "$scope module pio $end",
             *[f"$var wire 1 {ids[p]} GPIO{p} $end" for p in pins],
+            *[f"$var wire {width} {id_} {name} $end" for name, width, id_, _, _ in vectors],
             "$upscope $end",
             "$enddefinitions $end",
         ]
         last: Dict[int, Optional[int]] = {p: None for p in pins}
-        for t in self.sm.trace:
+        shown: Dict[str, Optional[int]] = {id_: None for _, _, id_, _, _ in vectors}
+        for i, t in enumerate(self.sm.trace):  # all traces have the same cycles
             changes = []
             for p in pins:
                 bit = (t.pins >> p) & 1
                 if last[p] != bit:
                     last[p] = bit
                     changes.append(f"{bit}{ids[p]}")
+            for _, _, id_, trace, field_ in vectors:
+                value = getattr(trace[i], field_)
+                if shown[id_] != value:
+                    shown[id_] = value
+                    changes.append(f"b{value:b} {id_}")
             if changes:
                 lines.append(f"#{t.clock}")
                 lines.extend(changes)
         lines.append(f"#{self.clock}")
+        return "\n".join(lines) + "\n"
+
+    def to_csv(self) -> str:
+        """The traces: for each clock cycle, a line for each state machine."""
+        lines = ["clock,cycles,sm,pc,instruction,x,y,gpio,stalled,irq,idle"]
+        for entries in zip(*(m.trace for m in self.machines)):
+            for m, e in zip(self.machines, entries):
+                text = m.entry_text(e).replace('"', "'")
+                lines.append(
+                    f'{e.clock},{e.cycles},{m.number},{e.pc},"{text}",{e.x},{e.y},0x{e.pins:08X},{int(e.stalled)},'
+                    f"0x{e.irq:02X},{e.idle}"
+                )
         return "\n".join(lines) + "\n"
