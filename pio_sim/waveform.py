@@ -88,8 +88,10 @@ class WaveCanvas(QWidget):
         mask = self.auto_mask | self.get_session().input_pins()
         return [p for p in range(32) if (mask >> p) & 1]
 
-    def rows(self) -> List[str]:
-        return (["PC"] if self.show_pc else []) + [f"GPIO{n}" for n in self.pins()]
+    def rows(self) -> List[Tuple[str, int]]:
+        """("PC", number of the state machine) and ("GPIO", number of the pin) for each row."""
+        machines = self.get_session().machines if self.show_pc else []
+        return [("PC", m.number) for m in machines] + [("GPIO", n) for n in self.pins()]
 
     # -- geometry ------------------------------------------------------------------
     def rows_view_h(self) -> int:
@@ -205,28 +207,32 @@ class WaveCanvas(QWidget):
         p.save()
         p.setClipRect(QRectF(plot_l, RULER_H, w - plot_l, h - RULER_H))
         y = RULER_H - self.y0
-        for row, name in enumerate(rows):
+        for row, (kind, n) in enumerate(rows):
             top = y + row * self.row_h
             if row % 2:
                 p.fillRect(QRectF(plot_l, top, w - plot_l, self.row_h), T.qc("#ffffff", 6))
-            if name == "PC":
-                self._draw_pc(p, tr, i0, i1, stride, top)
+            if kind == "PC":
+                self._draw_pc(p, s.machine(n).trace, i0, i1, stride, top)  # all traces have the same cycles
             else:
-                self._draw_pin(p, s, int(name[4:]), i0, i1, stride, top)
+                self._draw_pin(p, s, n, i0, i1, stride, top)
         p.restore()
 
         # row labels
         p.setClipRect(QRectF(0, RULER_H, w, h - RULER_H))
         p.setFont(T.mono(9.5))
-        for row, name in enumerate(rows):
+        several = len(s.machines) > 1
+        for row, (kind, n) in enumerate(rows):
             top = y + row * self.row_h
+            name = "PC" if kind == "PC" and not several else f"SM{n} PC" if kind == "PC" else f"GPIO{n}"
             cur = tr[min(max(hover_i, 0), len(tr) - 1)] if tr else None
             past = cur if hover_t is not None and 0 <= hover_i and hover_clock < s.clock else None
-            if name == "PC":
-                val = f"{cur.pc if cur else s.sm.state.program_counter}"
-                col = T.AMBER
+            if kind == "PC":
+                m = s.machine(n)
+                val = f"{m.trace[min(max(hover_i, 0), len(tr) - 1)].pc if tr else m.state.program_counter}"
+                col = T.AMBER if m is s.sm else T.DIM
+                if several and m is s.sm:
+                    p.fillRect(QRectF(0, top + 6, 3, self.row_h - 12), T.qc(T.AMBER))
             else:
-                n = int(name[4:])
                 is_out = ((past.dirs if past else s.sm.state.pin_directions) >> n) & 1
                 if past:
                     val = str((past.pins >> n) & 1)
@@ -470,7 +476,7 @@ class WaveformView(QWidget):
         self.btn_fit = tb("Fit", "Zoom to show the whole run (or double-click the plot)")
         self.btn_in = tb("＋", "Zoom in (Ctrl+wheel)")
         self.btn_out = tb("－", "Zoom out (Ctrl+wheel)")
-        self.btn_pc = tb("PC row", "Show which instruction is executing", True)
+        self.btn_pc = tb("PC row", "Show which instruction each state machine is executing", True)
         self.btn_pc.setChecked(True)
         self.btn_pins = tb("Pins ▾", "Choose which GPIOs are plotted")
         self.btn_pins.setPopupMode(QToolButton.InstantPopup)

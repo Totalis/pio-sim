@@ -213,8 +213,11 @@ def apply_changes(setup: SimSetup, old: Dict[str, str], new: Dict[str, str]) -> 
     for key in old:
         if key not in new:
             _clear_key(setup, key)
+    changed = [key for key, val in new.items() if old.get(key) != val]
+    # One that was removed in the window comes back with all of its settings when its line is edited
+    back = {n for n, _ in map(_split_key, changed) if n.isdigit() and int(n) not in setup.machines}
     for key, val in new.items():
-        if old.get(key) != val:
+        if key in changed or _split_key(key)[0] in back:
             _set_key(setup, key, val)
     return parse(new)[1]
 

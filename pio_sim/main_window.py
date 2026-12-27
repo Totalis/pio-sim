@@ -6,7 +6,7 @@ import os
 import sys
 import time
 from html import escape
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QElapsedTimer, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -37,13 +38,13 @@ from PySide6.QtWidgets import (
 from . import simfile, theme as T
 from .dialogs import ClockDialog, PatternDialog
 from .editor import CodeEditor
-from .engine import STARTUP_SETTINGS, Machine, Pattern, Session, SMConfig, Wave, rotate_right
+from .engine import STARTUP_SETTINGS, Machine, MachineSetup, Pattern, Session, SMConfig, Wave, rotate_right
 from .examples import DEFAULT_EXAMPLE, EXAMPLES
 from .loader import link
 from .pioasm import AsmError, assemble, assemble_instruction
 from .tables import ListingTable, TraceView
 from .waveform import WaveformView
-from .widgets import Card, ConfigPanel, FifoView, IrqFlags, PinGrid, RegistersCard, dim_label, mono_label
+from .widgets import Card, ConfigPanel, FifoView, IrqFlags, MachineBar, PinGrid, RegistersCard, dim_label, mono_label
 
 SPEEDS = [
     ("1 cycle/s", 1),
@@ -71,7 +72,9 @@ and their own outputs after 4, or 1 cycle sooner for WAIT GPIO and JMP PIN. Bypa
 synchronizer of a pin takes 2 cycles off.</p>
 <p><b>Clock.</b> A step is one cycle of the system clock. With a clock divider, the state machine only
 runs in some of them; the trace leaves out the others.</p>
-<p><b>Limits.</b> The RP2040 is simulated, with one state machine.</p>"""
+<p><b>State machines.</b> Up to four run together, and share the pins, the IRQ flags and the 32
+instructions of memory. The buttons SM0 to SM3 choose the one that the window shows.</p>
+<p><b>Limits.</b> The RP2040 is simulated, with one of its two PIO blocks.</p>"""
 
 
 class Chip(QLabel):
@@ -106,7 +109,8 @@ class MainWindow(QMainWindow):
         self._stop_clock: Optional[int] = None
         self._bp_addrs: set = set()
         self._rx_shown = 0
-        self._last_res = None
+        self._assembled = None  # the source as assembled, and
+        self._last_res = None  # with the programs of the state machines in use
         self._sim_directives: Dict[str, str] = {}  # the @sim settings as last read from the source
         self._sim_problems: List[str] = []
         self._saved_header = ""  # the setup as last loaded or saved, to spot unsaved changes
@@ -186,6 +190,19 @@ class MainWindow(QMainWindow):
         self.halt_lbl.setStyleSheet(f"color: {T.RED};")
         self.halt_lbl.hide()
         self.machine.body.addWidget(self.halt_lbl)
+
+        self.program_box = QComboBox()
+        self.program_box.setToolTip("The program that this state machine runs. Changing it resets the simulation.")
+        self.program_box.activated.connect(self._program_chosen)
+        self.b_remove = QPushButton("Remove")
+        self.b_remove.clicked.connect(self._remove_machine)
+        self.program_row = QWidget()
+        pr = QHBoxLayout(self.program_row)
+        pr.setContentsMargins(0, 0, 0, 0)
+        pr.addWidget(dim_label("Program"))
+        pr.addWidget(self.program_box, 1)
+        pr.addWidget(self.b_remove)
+        self.machine.body.addWidget(self.program_row)
 
         self.b_enable = QPushButton("Stop SM")
         self.b_enable.clicked.connect(self._toggle_enabled)
@@ -318,14 +335,26 @@ class MainWindow(QMainWindow):
         self.right_tabs.addTab(scroller([self.fifos, self.gpio]), "FIFOs && GPIO")
         self.right_tabs.addTab(scroller([self.config]), "State machine config")
 
+        self.machine_bar = MachineBar()
+        self.machine_bar.selected.connect(self._select_machine)
+        self.machine_bar.addRequested.connect(self._add_requested)
+        machine_split = QSplitter(Qt.Horizontal)
+        machine_split.addWidget(mid_scroll)
+        machine_split.addWidget(self.right_tabs)
+        machine_split.setSizes([470, 490])
+        machine_box = QWidget()
+        mb = QVBoxLayout(machine_box)
+        mb.setContentsMargins(0, 0, 0, 0)
+        mb.setSpacing(0)
+        mb.addWidget(self.machine_bar)
+        mb.addWidget(machine_split, 1)
+
         top_split = QSplitter(Qt.Horizontal)
         top_split.addWidget(left_split)
-        top_split.addWidget(mid_scroll)
-        top_split.addWidget(self.right_tabs)
+        top_split.addWidget(machine_box)
         top_split.setStretchFactor(0, 4)
-        top_split.setStretchFactor(1, 3)
-        top_split.setStretchFactor(2, 3)
-        top_split.setSizes([640, 470, 490])
+        top_split.setStretchFactor(1, 6)
+        top_split.setSizes([640, 960])
 
         # bottom tabs -------------------------------------------------------------
         self.wave = WaveformView(lambda: self.session)
@@ -362,9 +391,9 @@ class MainWindow(QMainWindow):
 
         self.a_run = act("▶  Run", self._toggle_run, "F5", "Run / pause")
         self.a_step = act("Step cycle", self._step_once, "F10", "Advance one clock cycle (an instruction, a stall, or one delay cycle)")
-        self.a_stepi = act("Step instr", self._step_instruction, "F11", "Execute one whole instruction, including its delay cycles")
+        self.a_stepi = act("Step instr", self._step_instruction, "F11", "Execute one whole instruction of the state machine shown, including its delay cycles")
         self.a_back = act("Back", self._step_back, "Shift+F10", "Undo one clock cycle")
-        self.a_reset = act("Reset", self._reset, "Ctrl+R", "Reset the state machine")
+        self.a_reset = act("Reset", self._reset, "Ctrl+R", "Reset the simulation")
         self.a_runfor = act("Run for N cycles…", self._run_for, "Ctrl+Shift+R")
         self.a_bp = act("Toggle breakpoint on line", self._toggle_bp_at_cursor, "F9")
         self.a_open = act("Open…", self._open, "Ctrl+O")
@@ -400,8 +429,6 @@ class MainWindow(QMainWindow):
         ex = QToolButton()
         ex.setText("Examples ▾")
         ex.setPopupMode(QToolButton.InstantPopup)
-        from PySide6.QtWidgets import QMenu
-
         m = QMenu(ex)
         for name in EXAMPLES:
             m.addAction(name, lambda n=name: self._load_example(n))
@@ -469,12 +496,15 @@ class MainWindow(QMainWindow):
             # settings would still be in force and the next Save would write them into this one.
             setup, self._sim_problems = simfile.parse(res.sim_directives)
             old = None
+            s.selected = 0
         else:
             # Only what was just edited, so that this does not undo changes made in the window
             old, setup = self._current_setup(), self._current_setup()
             self._sim_problems = simfile.apply_changes(setup, self._sim_directives, res.sim_directives)
         self._sim_directives = dict(res.sim_directives)
+        self._assembled = res
         self._last_res = res = link(res, setup)
+        shown = s.selected
 
         chosen = {n: m.program for n, m in setup.machines.items()}
         if old is None or chosen != {n: m.program for n, m in old.machines.items()} or (
@@ -500,15 +530,20 @@ class MainWindow(QMainWindow):
             for m in s.machines:
                 m.tx_queue = setup.machines[m.number].tx
         self.config.load(s.sm.config)
-        if old is None or s.sm.tx_queue != old.machines[s.selected].tx:
+        if old is None or s.sm.tx_queue != old.machines[shown].tx:
             self._lock_queue_edit(s.sm.tx_queue)
+        self._program_changed(res.ok or load_sim)
 
-        if res.ok or load_sim:
+    def _program_changed(self, show_code: bool):
+        """Bring the window in line with what the state machines run now."""
+        s, res = self.session, self._last_res
+        if show_code:
             self.listing.load(s.sm.program)
             lines = {i.line: a for a, i in s.memory.items()}
             self.editor.set_valid_lines(lines.keys())
             self.editor.set_addr_map(lines)
             self._breakpoints_changed()
+        self._update_programs()
         self._update_problems()
         self._set_controls_enabled(res.ok)
         self._refresh()
@@ -521,7 +556,91 @@ class MainWindow(QMainWindow):
         self.wave.reset(self._mapped_mask())
         self._rx_shown = 0
         self.rx_list.clear()
-        self.trace.model_.sync()
+        self.trace.model_.reset()
+
+    # ----------------------------------------------------------- choice of state machine --
+    def _select_machine(self, number: int):
+        """Show another state machine. This changes nothing in the simulation."""
+        s = self.session
+        if number == s.selected:
+            return
+        s.selected = number
+        self.config.load(s.sm.config)
+        self._lock_queue_edit(s.sm.tx_queue)
+        self._rx_shown = 0
+        self.rx_list.clear()
+        self.trace.model_.reset()
+        self.trace.scrollToBottom()
+        self.listing.load(s.sm.program)
+        self._update_programs()
+        self._refresh()
+
+    def _program_of(self, name: str) -> int:
+        """Index of a program by its name in a setup, or -1 if there is no such program."""
+        names = [p.name for p in self._assembled.programs]
+        return (0 if names else -1) if not name else names.index(name) if name in names else -1
+
+    def _update_programs(self):
+        """The choice of programs for the state machine shown."""
+        programs, sm = self._assembled.programs, self.session.sm
+        self.program_box.clear()
+        self.program_box.addItems([p.name if p.line else "(the only program)" for p in programs])
+        self.program_box.setCurrentIndex(self._program_of(sm.program_name))
+        self.program_box.setPlaceholderText(f"{sm.program_name}?")
+        self.b_remove.setText(f"Remove SM{sm.number}")
+        self.b_remove.setVisible(sm.number != 0)
+        self.program_row.setVisible(sm.number != 0 or len(programs) > 1 or self.program_box.currentIndex() < 0)
+
+    def _change_machines(self, change: Callable[[Dict[int, MachineSetup]], None], select: int, message: str):
+        """Change which state machines there are or what they run, and reset."""
+        self._stop()
+        if self.asm_timer.isActive():
+            self.asm_timer.stop()
+            self._assemble()
+        s, setup = self.session, self._current_setup()
+        change(setup.machines)
+        self._last_res = link(self._assembled, setup)
+        s.load(setup.machines, self._last_res.machines)
+        s.selected = select
+        self._reset_views()
+        self.config.load(s.sm.config)
+        self._lock_queue_edit(s.sm.tx_queue)
+        self.status_msg.setText(message)
+        self._program_changed(True)
+
+    def _name_of(self, index: int) -> str:
+        """What a setup calls a program; one without a .program line has no name of its own."""
+        p = self._assembled.programs[index]
+        return p.name if p.line else ""
+
+    def _add_requested(self, number: int):
+        programs = self._assembled.programs
+        if len(programs) < 2:
+            self._add_machine(number, 0)
+            return
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        for i, p in enumerate(programs):
+            menu.addAction(f"SM{number} runs {p.name}", lambda i=i: self._add_machine(number, i))
+        button = self.machine_bar.buttons[number]
+        menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
+
+    def _add_machine(self, number: int, program: int):
+        name = self._name_of(program) if self._assembled.programs else ""
+        self._change_machines(lambda machines: machines.update({number: MachineSetup(program=name)}), number,
+                              f"Added SM{number} and reset")
+
+    def _remove_machine(self):
+        number = self.session.selected
+        self._change_machines(lambda machines: machines.pop(number), 0, f"Removed SM{number} and reset")
+
+    def _program_chosen(self, index: int):
+        s = self.session
+        if index == self._program_of(s.sm.program_name):
+            return
+        name, number = self._name_of(index), s.selected
+        self._change_machines(lambda machines: setattr(machines[number], "program", name), number,
+                              f"SM{number} now runs {name}; reset")
 
     def _mapped_mask(self) -> int:
         mask = 0
@@ -537,7 +656,7 @@ class MainWindow(QMainWindow):
         items += [(0, "warning", m) for m in self._sim_problems]
         if res.ok:
             for m in self.session.machines:
-                who = f"SM{m.number}: " if len(self.session.machines) > 1 else ""
+                who = self._who(m)
                 items += [(ln, "warning", who + msg) for ln, msg in m.config_warnings()]
         for line, sev, msg in items:
             if line:
@@ -556,6 +675,10 @@ class MainWindow(QMainWindow):
             self.asm_chip.set(f"{len(self.session.memory)} instr · assembled", "ok")
         else:
             self.asm_chip.set(f"{n_err} error{'s' if n_err != 1 else ''}", "err")
+
+    def _who(self, m: Machine) -> str:
+        """Start of a message about a state machine, when there are several."""
+        return f"SM{m.number}: " if len(self.session.machines) > 1 else ""
 
     def _set_controls_enabled(self, ok: bool):
         for a in (self.a_run, self.a_step, self.a_stepi, self.a_back, self.a_runfor):
@@ -622,8 +745,8 @@ class MainWindow(QMainWindow):
             if reason == "halted":
                 self.status_msg.setText(s.halted or "")
             elif reason == "breakpoint":
-                line = min(self._at_breakpoint(), default="?")
-                self.status_msg.setText(f"Breakpoint at line {line}")
+                self.status_msg.setText("Stopped: " + ",  ".join(f"{self._who(m)}breakpoint at line {line}"
+                                                   for m, line in self._at_breakpoint()))
             elif reason == "done":
                 self.status_msg.setText(f"Ran to clock {s.clock}")
         self._refresh()
@@ -639,16 +762,16 @@ class MainWindow(QMainWindow):
             return "halted"
         return None
 
-    def _at_breakpoint(self) -> List[int]:
-        """Lines of the breakpoints that a state machine has just reached. This leaves out those where
-        it is stalled, so that a run stops on reaching an instruction and not again on every cycle."""
-        lines = []
+    def _at_breakpoint(self) -> List[Tuple[Machine, int]]:
+        """The state machines that have just reached a breakpoint, and its line. This leaves out those that
+        are stalled there, so that a run stops on reaching an instruction and not again on every cycle."""
+        reached = []
         for m in self.session.machines:
             pc = m.state.program_counter
             last = m.trace[-1] if m.trace else None
             if m.reaches(self._bp_addrs) and not (last and last.stalled and last.pc == pc):
-                lines.append(self.session.memory[pc].line)
-        return lines
+                reached.append((m, self.session.memory[pc].line))
+        return reached
 
     def _step_once(self):
         self._stop()
@@ -670,9 +793,9 @@ class MainWindow(QMainWindow):
 
     def _step_back(self):
         self._stop()
-        config = self.session.sm.config
+        configs = [m.config for m in self.session.machines]
         if self.session.step_back():
-            undone = self.session.sm.config != config
+            undone = [m.config for m in self.session.machines] != configs
             if undone:
                 self.config.load(self.session.sm.config)
                 self._update_problems()
@@ -718,7 +841,7 @@ class MainWindow(QMainWindow):
         self._refresh()
 
     def _configure(self, config: SMConfig, machine: Optional[Machine] = None):
-        """Change the settings, from the current cycle on if the program has run."""
+        """Change the settings, from the current cycle on if the simulation has run."""
         s = self.session
         machine = machine or s.sm
         at_start, old = s.clock == 0, machine.config
@@ -925,7 +1048,8 @@ class MainWindow(QMainWindow):
                     f"0x{e.irq:02X},{e.idle}\n"
                 )
             if self._write_export(path, "".join(lines)):
-                self.status_msg.setText(f"Wrote {path}")
+                which = f" (SM{s.selected} only)" if len(s.machines) > 1 else ""
+                self.status_msg.setText(f"Wrote {path}{which}")
 
     def _write_export(self, path: str, text: str) -> bool:
         try:
@@ -1050,8 +1174,21 @@ class MainWindow(QMainWindow):
         cycles = m.delay_left or m.clocked_in
         return f"in {cycles} cycle{'s' if cycles != 1 else ''}" if cycles else None
 
+    def _machine_texts(self) -> Dict[int, Tuple[str, str]]:
+        """Name and activity of each state machine, for its button."""
+        s, texts = self.session, {}
+        for m in s.machines:
+            i = self._program_of(m.program_name)
+            name = self._name_of(i) if i >= 0 else m.program_name + "?"
+            last = m.trace[-1] if m.trace else None
+            what = "stopped" if not m.enabled else "delay" if m.delay_left else "stalled" if last and last.stalled else ""
+            pc = f"PC {m.state.program_counter}"
+            texts[m.number] = (f"SM{m.number} {name}".rstrip(), f"{pc} {what}".rstrip())
+        return texts
+
     def _refresh(self):
         s = self.session
+        self.machine_bar.set_machines(self._machine_texts(), s.selected)
         st = s.sm.state
         prev = s.sm.previous_state
         ins = s.sm.current_instruction()
@@ -1106,7 +1243,9 @@ class MainWindow(QMainWindow):
             hint = f"<span style='color:{T.FAINT}'>continues {later}</span>"
         self.hint_lbl.setVisible(bool(hint))
         self.hint_lbl.setText(hint or "")
-        self.pc_status.setText(f"clock {s.clock}   PC {st.program_counter}   steps {len(s.sm.trace)}   ")
+        self.auto_feed.setChecked(s.sm.auto_feed)
+        self.auto_drain.setChecked(s.sm.auto_drain)
+        self.pc_status.setText(f"{self._who(s.sm)}clock {s.clock}   PC {st.program_counter}   steps {len(s.sm.trace)}   ")
 
         self.b_enable.setText("Stop SM" if s.sm.enabled else "Start SM")
         self.b_enable.setToolTip(
@@ -1128,6 +1267,8 @@ class MainWindow(QMainWindow):
             self._rx_shown = len(s.sm.rx_log)
             self.rx_list.scrollToBottom()
 
+        places = {m.number: m.active_instruction() for m in s.machines} if len(s.machines) > 1 else {}
+        self.editor.set_machine_lines({n: i.line if i else 0 for n, i in places.items()})
         self.editor.set_exec_line(act.line if act else 0, delay=bool(s.sm.delay_left))
         self.listing.highlight(act.addr if act else st.program_counter)
         self.wave.refresh()

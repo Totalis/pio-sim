@@ -7,7 +7,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QTextCursor, QTextDocument, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox
 
 from pio_sim import simfile, theme as T
 from pio_sim.engine import Pattern, Wave
@@ -820,7 +820,7 @@ def test_breakpoint_in_the_program_of_another_state_machine(win, app):
     win.speed.setCurrentIndex(win.speed.count() - 1)
     win._toggle_run()
     wait_until(app, lambda: not win._running)
-    assert win.session.clock == 2 and win.status_msg.text() == "Breakpoint at line 7"
+    assert win.session.clock == 2 and win.status_msg.text() == "Stopped: SM1: breakpoint at line 7"
 
 
 def test_editing_lines_of_another_state_machine(win):
@@ -846,3 +846,168 @@ def test_program_with_an_origin(win):
     win.b_exec.click()
     win._step_once()
     assert not win.session.halted and win.session.sm.state.program_counter == 9
+
+
+def test_choosing_a_state_machine_shows_everything_of_it(win):
+    win._load_source(TWO)
+    buttons = win.machine_bar.buttons
+    assert buttons[0].isChecked() and buttons[0].text().startswith("SM0 a") and buttons[2].text() == "＋ SM2"
+    for _ in range(4):
+        win._step_once()
+    buttons[1].click()
+    s = win.session
+    assert s.selected == 1 and s.clock == 4 and buttons[1].isChecked() and not buttons[0].isChecked()
+    assert win.config.set_base.value() == 3 and win.tx_queue_edit.text() == "0x7"
+    assert win.listing.rowCount() == 3 and win.listing.item(0, 0).text() == "1"
+    model = win.trace.model_
+    assert model.rowCount() == 4 and model.data(model.index(0, 4)) == "set pins, 1"
+    assert win.editor.exec_line == 6 and win.editor.machine_lines == {0: 3, 1: 6}
+    buttons[1].click()
+    assert buttons[1].isChecked()  # a click on the one that is shown does not turn it off
+    win.config.set_base.setValue(6)
+    win.auto_feed.setChecked(False)
+    assert [m.config.set_base for m in s.machines] == [0, 6]
+    buttons[0].click()
+    assert win.config.set_base.value() == 0 and win.auto_feed.isChecked() and win.tx_queue_edit.text() == ""
+    assert not s.machines[1].auto_feed and s.machines[1].tx_queue == [7]
+
+
+def test_received_words_are_those_of_the_state_machine_shown(win):
+    win._load_source("; @sim sm=1 program=b\n.program a\nself: jmp self\n.program b\nset x, 5\nmov isr, x\npush\n")
+    for _ in range(3):
+        win._step_once()
+    assert win.rx_list.count() == 0
+    win._select_machine(1)
+    assert win.rx_list.count() == 1 and "0x00000005" in win.rx_list.item(0).text()
+    win._select_machine(0)
+    assert win.rx_list.count() == 0
+
+
+def test_adding_and_removing_a_state_machine(win, tmp_path):
+    source = ".program a\nself: jmp self\n.program b\nset pins, 1\n"
+    win._load_source(source)
+    win._step_once()
+    assert win.problems.count() == 1 and "No state machine runs" in win.problems.item(0).text()
+    win._add_machine(2, 1)
+    s = win.session
+    assert [m.number for m in s.machines] == [0, 2] and s.selected == 2 and s.clock == 0
+    assert "No problems" in win.problems.item(0).text() and win._is_modified()
+    assert win.program_box.currentText() == "b" and not win.b_remove.isHidden()
+    win.config.set_base.setValue(4)
+    win.path = str(tmp_path / "a.pio")
+    win._save()
+    header = "; @sim sm=2 program=b set_base=4\n"
+    assert (tmp_path / "a.pio").read_text() == header + source and s.selected == 2 and not win._is_modified()
+    win.b_remove.click()
+    assert [m.number for m in s.machines] == [0] and s.selected == 0 and win.b_remove.isHidden()
+    edit(win, win.editor.toPlainText() + "nop\n")  # does not bring it back
+    assert len(s.machines) == 1
+    edit(win, win.editor.toPlainText().replace("set_base=4", "set_base=5"))  # but this does, as in the file
+    assert s.machines[1].program.name == "b" and s.machines[1].config.set_base == 5
+
+
+def test_add_button(win):
+    win._load_source("nop\n")
+    assert win.program_row.isHidden()
+    win.machine_bar.buttons[1].click()  # no choice of programs, so no menu
+    assert [m.number for m in win.session.machines] == [0, 1]
+    assert simfile.format_header(win._current_setup()) == "; @sim sm=1"
+    win._load_source(".program a\nnop\n.program b\nnop\n")
+    win.machine_bar.buttons[3].click()
+    menu = [m for m in win.findChildren(QMenu) if m.isVisible()][0]
+    assert [a.text() for a in menu.actions()] == ["SM3 runs a", "SM3 runs b"]
+    menu.actions()[1].trigger()
+    menu.close()
+    assert win.session.machine(3).program.name == "b"
+
+
+def test_choosing_another_program(win):
+    win._load_source(TWO)
+    win._step_once()
+    win.program_box.activated.emit(0)  # the one that it runs already
+    assert win.session.clock == 1
+    win.program_box.activated.emit(1)
+    s = win.session
+    assert s.clock == 0 and len(s.memory) == 3 and s.machines[0].program is s.machines[1].program
+    assert win.listing.rowCount() == 3 and simfile.format_header(win._current_setup()).startswith("; @sim program=b\n")
+    edit(win, TWO.replace("program=b", "program=c"))
+    win._select_machine(1)
+    assert win.program_box.currentIndex() == -1 and "c?" in win.machine_bar.buttons[1].text()
+    win.program_box.activated.emit(0)
+    assert win._last_res.ok and win.a_run.isEnabled()
+
+
+def test_removing_the_line_of_the_state_machine_shown(win):
+    win._load_source(TWO)
+    win._select_machine(1)
+    win._step_once()
+    edit(win, TWO.split("\n", 1)[1])
+    assert win.session.selected == 0 and win.tx_queue_edit.text() == "" and win.listing.rowCount() == 1
+    assert win.editor.machine_lines == {}
+    win._load_source(TWO)
+    win._select_machine(1)
+    win._load_source(TWO)
+    assert win.session.selected == 0
+
+
+def test_undoing_a_change_of_another_state_machine(win):
+    win._load_source(TWO)
+    win._step_once()
+    win._select_machine(1)
+    win.config.set_base.setValue(9)
+    win._select_machine(0)
+    win._step_once()
+    win._step_back()
+    win._step_back()
+    assert "undid" in win.status_msg.text()
+    win._select_machine(1)
+    assert win.config.set_base.value() == 3
+
+
+def test_step_instruction_follows_the_state_machine_shown(win):
+    win._load_source("; @sim sm=1 program=b\n.program a\nnop\n.program b\nnop [6]\n")
+    win._step_instruction()
+    assert win.session.clock == 1
+    win._reset()
+    win._select_machine(1)
+    win._step_instruction()
+    assert win.session.clock == 7
+
+
+def test_waveform_has_a_pc_row_for_each_state_machine(win, app):
+    win._load_source(TWO)
+    rows = win.wave.canvas.rows
+    assert [r for r in rows() if r[0] == "PC"] == [("PC", 0), ("PC", 1)] and ("GPIO", 3) in rows()
+    win._step_once()
+    win.wave.grab()
+    win.wave.btn_pc.click()
+    assert all(kind == "GPIO" for kind, _ in rows())
+    win.wave.btn_pc.click()
+
+
+def test_trace_of_a_state_machine_with_another_divider(win):
+    win._load_source("; @sim sm=1 clock_divider=2\nnop\n")
+    for _ in range(6):
+        win._step_once()
+    model = win.trace.model_
+    counts = []
+    for number in (0, 1, 0):
+        win._select_machine(number)
+        counts.append(model.rowCount())
+    assert counts == [6, 3, 6]
+
+
+def test_stepping_back_only_mentions_settings_that_it_undid(win):
+    win._load_source(TWO)
+    win._step_once()
+    win._step_back()
+    assert win.status_msg.text() == ""
+
+
+def test_each_pc_row_draws_its_own_trace(win, monkeypatch):
+    win._load_source(TWO)
+    win._step_once()
+    drawn = []
+    monkeypatch.setattr(win.wave.canvas, "_draw_pc", lambda p, trace, *args: drawn.append(trace))
+    win.wave.canvas.grab()
+    assert [t is m.trace for t, m in zip(drawn[:2], win.session.machines)] == [True, True]

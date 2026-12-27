@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QPainter, QPen, QValidator
@@ -44,6 +44,55 @@ class Card(QFrame):
         self.body = QVBoxLayout()
         self.body.setSpacing(6)
         lay.addLayout(self.body)
+
+
+class MachineBar(QFrame):
+    """A button for each of the four state machines, to choose the one that the window shows. Those
+    that are not in use offer to add one."""
+
+    selected = Signal(int)
+    addRequested = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet(f"MachineBar {{ background: {T.BG}; border-bottom: 1px solid {T.BORDER}; }}")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(8)
+        self.buttons: List[QPushButton] = []
+        self._used = [False] * 4
+        for n in range(4):
+            b = QPushButton()
+            b.setObjectName("noMachine")
+            b.setMinimumWidth(60)
+            b.setFont(T.mono(9))
+            b.clicked.connect(lambda _=False, n=n: self._clicked(n))
+            lay.addWidget(b, 1)
+            self.buttons.append(b)
+
+    def _clicked(self, n: int):
+        if self._used[n]:
+            self.buttons[n].setChecked(True)  # also when it was selected already
+            self.selected.emit(n)
+        else:
+            self.addRequested.emit(n)
+
+    def set_machines(self, texts: Dict[int, Tuple[str, str]], selected: int):
+        """(name, what it is doing) of each state machine in use, by number."""
+        for n, b in enumerate(self.buttons):
+            used = n in texts
+            if used != self._used[n]:
+                self._used[n] = used
+                b.setObjectName("machine" if used else "noMachine")
+                b.setCheckable(used)
+                b.style().unpolish(b)
+                b.style().polish(b)
+            text = "\n".join(texts[n]) if used else f"＋ SM{n}"
+            if b.text() != text:
+                b.setText(text)
+                b.setToolTip(f"Show state machine {n}" if used else f"Add state machine {n}")
+            if used:
+                b.setChecked(n == selected)
 
 
 def dim_label(text="", mono=False) -> QLabel:

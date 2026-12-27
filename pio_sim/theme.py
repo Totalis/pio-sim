@@ -89,6 +89,11 @@ QPushButton {{ background: {RAISED}; border: 1px solid {BORDER}; border-radius: 
 QPushButton:hover {{ border-color: {FAINT}; }}
 QPushButton:pressed {{ background: {BORDER}; }}
 QPushButton:disabled {{ color: {FAINT}; }}
+QPushButton#machine {{ background: {PANEL}; text-align: left; padding: 5px 10px; }}
+QPushButton#machine:hover {{ border-color: {FAINT}; }}
+QPushButton#machine:checked {{ background: {RAISED}; border-color: {ACCENT}; }}
+QPushButton#noMachine {{ background: transparent; border: 1px dashed {BORDER}; color: {DIM}; padding: 5px 10px; }}
+QPushButton#noMachine:hover {{ border-color: {FAINT}; color: {TEXT}; }}
 
 QLineEdit, QSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
     background: {PANEL}; border: 1px solid {BORDER}; border-radius: 6px; padding: 3px 6px; selection-background-color: #2c5f58; }}

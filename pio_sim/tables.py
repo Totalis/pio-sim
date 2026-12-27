@@ -37,6 +37,13 @@ class TraceModel(QAbstractTableModel):
             return COLUMNS[section]
         return None
 
+    def reset(self):
+        """Start again, for the trace of another state machine or after a reset."""
+        self.beginResetModel()
+        self._shown, self._seen, self._trim = [], 0, self.get_session().trimmed
+        self.endResetModel()
+        self.sync()
+
     def sync(self):
         """Bring the model in line with the session's trace; returns True if rows were added."""
         s = self.get_session()

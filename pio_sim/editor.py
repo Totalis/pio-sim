@@ -178,10 +178,11 @@ class CodeEditor(QPlainTextEdit):
         self.setStyleSheet(f"QPlainTextEdit {{ background: {T.BG}; border: none; border-radius: 0; padding: 0; }}")
         self.highlighter = PioHighlighter(self.document())
         self.gutter = _Gutter(self)
-        self.gutter.setToolTip("Left: source line number.  Right (teal): instruction address = PC value.\nClick to toggle a breakpoint.")
+        self.gutter.setToolTip("Left: source line number.  Right (teal): instruction address = PC value.\nWith several state machines, their numbers show which instruction each one is at.\nClick to toggle a breakpoint.")
         self.breakpoint_lines = BreakpointSet(self.document())
         self.exec_line = 0
         self.exec_delay = False
+        self.machine_lines: Dict[int, int] = {}  # state machine -> its line, if there are several
         self.diag_lines: Dict[int, str] = {}  # line -> "error" | "warning"
         self.valid_lines: Set[int] = set()  # lines that hold an instruction
         self.addr_map: Dict[int, int] = {}  # source line -> instruction address (PC value)
@@ -196,7 +197,11 @@ class CodeEditor(QPlainTextEdit):
     def gutter_width(self) -> int:
         adv = self.fontMetrics().horizontalAdvance("9")
         digits = max(2, len(str(self.blockCount())))
-        return 22 + adv * digits + 10 + adv * 2 + 24  # dot | line no. | addr | arrow
+        return 22 + adv * digits + 10 + adv * 2 + self._marks_width() + 24  # dot | line no. | addr | marks | arrow
+
+    def _marks_width(self) -> int:
+        """Room for the numbers of the state machines, each in its own column."""
+        return 6 + 4 * self.fontMetrics().horizontalAdvance("9") if self.machine_lines else 0
 
     def _update_gutter_width(self, *_):
         self.setViewportMargins(self.gutter_width(), 0, 0, 0)
@@ -246,7 +251,11 @@ class CodeEditor(QPlainTextEdit):
                     p.drawPolygon([_pt(x - 8, cy - 5), _pt(x, cy), _pt(x - 8, cy + 5)])
                 adv = fm.horizontalAdvance("9")
                 addr_w = adv * 2
-                addr_right = self.gutter.width() - 24
+                addr_right = self.gutter.width() - 24 - self._marks_width()
+                for number, at in self.machine_lines.items():
+                    if at == line:
+                        p.setPen(T.qc(ec if line == self.exec_line else T.VIOLET))
+                        p.drawText(addr_right + 8 + number * adv, top, adv + 1, h, Qt.AlignCenter, str(number))
                 num_right = addr_right - addr_w - 10
                 p.setPen(T.qc(ec if line == self.exec_line else T.FAINT))
                 p.drawText(0, top, num_right, h, Qt.AlignRight | Qt.AlignVCenter, str(line))
@@ -287,6 +296,17 @@ class CodeEditor(QPlainTextEdit):
                 bar = self.verticalScrollBar()
                 bar.setValue(max(0, blk.blockNumber() - 4))
 
+    def set_machine_lines(self, lines: Dict[int, int]):
+        """Show where each state machine is, by its number. For when there are several."""
+        if lines != self.machine_lines:
+            resized = bool(lines) != bool(self.machine_lines)
+            self.machine_lines = dict(lines)
+            if resized:
+                self._update_gutter_width()
+                self.gutter.resize(self.gutter_width(), self.gutter.height())
+            self._refresh_selections()
+            self.gutter.update()
+
     def set_diagnostics(self, diags: Dict[int, str]):
         self.diag_lines = diags
         self._refresh_selections()
@@ -323,6 +343,8 @@ class CodeEditor(QPlainTextEdit):
             line_sel(line, T.qc(T.RED if kind == "error" else T.AMBER, 28), underline=kind == "error")
         for line in self.breakpoint_lines:
             line_sel(line, T.qc(T.RED, 22))
+        for line in set(self.machine_lines.values()) - {0, self.exec_line}:
+            line_sel(line, T.qc(T.VIOLET, 28))
         if self.exec_line:
             line_sel(self.exec_line, T.qc(T.DELAY if self.exec_delay else T.AMBER, 48))
         self.setExtraSelections(sels)

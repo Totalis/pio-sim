@@ -37,6 +37,12 @@ state machine, from 1 to 3, and has its settings and TX words:
     ; @sim sm=1 program=uart_rx in_base=0 autopush=true push_threshold=8
 
 - `sm=1` alone adds one that runs the first program. State machines with the same program share its instructions.
+- In the window, *SM0* to *SM3* above the cards choose the state machine to look at: its state, FIFOs, settings, trace and
+  program. An unused one shows *＋*, and adds it with a program of your choice. *Program* and *Remove* are in the *Machine* card.
+  *Save* writes these changes to the file.
+- *Step instr*, *Stop SM*, *Restart SM* and *Execute* act on the one that is shown. Breakpoints stop the run when any of them gets there.
+- The editor highlights the line of the one that is shown, and marks where each of them is with its number beside the address. The
+  waveform has a PC row for each.
 - `inputs`, `driveN` and `sync_bypass` are for all state machines, so they go on lines without `sm=`.
 - The programs in use are loaded in the order of the file from address 0, or at their `.origin`. Together they have to fit in
   32 instructions. The PC is the address in memory, and `start_pc` counts from the start of the program. The Pico SDK loads
@@ -46,7 +52,6 @@ state machine, from 1 to 3, and has its settings and TX words:
 ## Conventions and limits
 - Every clock cycle is its own step: an instruction takes one cycle and each `[delay]` cycle after it is shown separately (status chip `DELAY k/n`, dashed `delay [n]` box in the PC row).
 - A pin written by an instruction changes at the start of that instruction's cycle and holds through its delay.
-- The window shows state machine 0 for now. Others run along with it, and share the pins and IRQ flags.
 - *Step cycle* is one cycle of the system clock. With a clock divider, *Step instr* runs up to the next instruction, and the trace counts the skipped cycles as part of the row before them. The divider is rounded to 1/256, as in the hardware.
 - Pins that are mapped by a change while the program runs keep their direction, as on the hardware. "Mapped pins start as outputs" is for the reset.
 - Stepping back past a change of the settings, an IRQ flag, or a stop, restart or executed instruction undoes that too.
