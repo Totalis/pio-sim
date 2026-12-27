@@ -5,7 +5,7 @@
     python compare.py --seed 123 --count 1 --mode slow --verbose      look at one program
 
 Random programs run on the Pico and in the simulator (pio_sim, which uses pioemu).
-  slow   the program counter, pins, directions and FIFO levels are compared after every cycle
+  slow   the program counter, pins, directions, IRQ flags and FIFO levels are compared after every cycle
   wide   like slow, with outputs mapped to any pins, wrapping past GPIO31; no pins are read
   inside like wide, but every pin stays an input: safe when something is connected
   fast   at full speed, including the input delay: what a second state machine sees on the pins
@@ -32,7 +32,7 @@ CHIP_PINS = 0x3FFFFFFF  # the RP2040 has no GPIO30 and 31
 USABLE = 0x1C7FFFFF
 PERIOD = 40  # us per cycle in the slow tests
 KINDS = ("jmp", "wait", "in", "out", "push/pull", "mov", "irq", "set")
-FIELDS = ("PC", "TX/RX levels", "output values", "directions", "pins", "popped word")
+FIELDS = ("PC", "TX/RX levels", "output values", "directions", "pins", "IRQ flags", "popped word")
 
 
 @dataclass
@@ -49,7 +49,7 @@ class Case:
 
 
 # -- random programs ------------------------------------------------------------------------ #
-def random_op(r, length, reads_pins, stim, dirs=True, execs=True, forward_from=None):
+def random_op(r, length, reads_pins, stim, dirs=True, execs=True, forward_from=None, more=False):
     """One instruction without its delay and side-set bits."""
     target = r.randrange(length) if forward_from is None else r.randrange(forward_from + 1, length)
     bits = r.choice([0, 1, 1, 2, 3, 5, 8, 16, r.randrange(32)])
@@ -57,6 +57,7 @@ def random_op(r, length, reads_pins, stim, dirs=True, execs=True, forward_from=N
     conditions = [0, 1, 2, 3, 4, 5, 7] + ([6, 6] if reads_pins else [])
     outs = [0, 0, 1, 2, 3, 6] + [4] * dirs + [7, 7] * execs + ([5] if forward_from is None else [])
     movs = [0, 1, 2, 6, 7] + [4] * execs
+    movs_from = sources + [5] * more  # STATUS
     choices = [
         lambda: r.choice(conditions) << 5 | target,
         lambda: 0x4000 | r.choice(sources) << 5 | bits,
@@ -65,9 +66,13 @@ def random_op(r, length, reads_pins, stim, dirs=True, execs=True, forward_from=N
         lambda: 0x6000 | r.choice(outs) << 5 | bits,
         lambda: 0x8000 | r.randrange(4) << 5,
         lambda: 0x8080 | r.randrange(4) << 5,
-        lambda: 0xA000 | r.choice(movs) << 5 | r.randrange(3) << 3 | r.choice(sources),
+        lambda: 0xA000 | r.choice(movs) << 5 | r.randrange(3) << 3 | r.choice(movs_from),
         lambda: 0xE000 | r.choice([0, 0, 1, 2] + [4] * dirs) << 5 | r.randrange(32),
     ]
+    if more:
+        flag = r.randrange(2) << 4 | r.randrange(8)
+        choices.append(lambda: 0xC000 | r.choice([0, 0, 1, 2, 2]) << 5 | flag)
+        choices.append(lambda: 0x2040 | r.randrange(2) << 7 | flag)
     if reads_pins:
         pin = r.choice(stim) if stim and r.random() < 0.8 else r.randrange(23)
         choices.append(lambda: 0x2000 | r.randrange(2) << 7 | r.randrange(2) << 5 | pin)
@@ -100,8 +105,9 @@ def random_word(r, op):
 def registers(c, side_set, wrap_target, wrap_top):
     """(EXECCTRL, SHIFTCTRL, PINCTRL, INPUT_SYNC_BYPASS) for a configuration."""
     return (
-        side_set.optional << 30 | side_set.pindirs << 29 | c.jmp_pin << 24 | wrap_top << 12 | wrap_target << 7,
-        (c.pull_threshold & 31) << 25 | (c.push_threshold & 31) << 20 | c.shift_osr_right << 19
+        side_set.optional << 30 | side_set.pindirs << 29 | c.jmp_pin << 24 | c.out_en_sel << 19 | c.inline_out_en << 18
+        | c.out_sticky << 17 | wrap_top << 12 | wrap_target << 7 | c.status_sel << 4 | c.status_n,
+        (c.fifo_join == "rx") << 31 | (c.fifo_join == "tx") << 30 | (c.pull_threshold & 31) << 25 | (c.push_threshold & 31) << 20 | c.shift_osr_right << 19
         | c.shift_isr_right << 18 | c.autopull << 17 | c.autopush << 16,
         side_set.field_bits << 29 | c.set_count << 26 | c.out_count << 20 | c.in_base << 15
         | c.sideset_base << 10 | c.set_base << 5 | c.out_base,
@@ -130,6 +136,12 @@ def settle(s):
     s.block.state = replace(s.block.state, pin_history=())
 
 
+def slow_step(s):
+    """A cycle of the state machine, with one before and after it that the clock divider skips. The changes from
+    outside come long before, which matters to IRQ WAIT, and the state is noted long after, which matters to OUT_STICKY."""
+    return s.step() and s.step() and s.step()
+
+
 def common_config(r, op, low, high, any_pins):
     """Random settings whose outputs stay on the pins low..high, unless they may be on any."""
     def span(most):
@@ -151,7 +163,9 @@ def common_config(r, op, low, high, any_pins):
 
 
 def slow_case(seed, mode, cycles=48):
+    """One of three programs is limited to what the first versions of this test had."""
     r = random.Random(f"{mode} {seed}")
+    more = seed % 3 > 0
     case = Case(seed, mode)
     wide, drives = mode != "slow", mode != "inside"
     length = r.randint(2, 12)
@@ -160,7 +174,7 @@ def slow_case(seed, mode, cycles=48):
     low, high = (8, 22) if first == 0 else (0, 14)
 
     def op():
-        return random_op(r, length, not wide, stim, dirs=drives, execs=not wide)
+        return random_op(r, length, not wide, stim, dirs=drives, execs=not wide, more=more)
 
     side_set = random_side_set(r)
     side_set.pindirs &= drives
@@ -168,6 +182,12 @@ def slow_case(seed, mode, cycles=48):
     wrap_top = r.randrange(1, length)
     wrap_target = r.randrange(wrap_top + 1)
     config = common_config(r, op, low, high, wide)
+    config.clock_divider = 3
+    if more:
+        config.fifo_join = r.choice(["none", "none", "tx", "rx"])
+        config.status_sel, config.status_n = r.randrange(2), r.randrange(10)
+        config.out_sticky, config.inline_out_en = r.random() < 0.3, r.random() < 0.3
+        config.out_en_sel = r.choice([0, 1, 2, r.randrange(32)])
     if side_set.count:
         config.sideset_base = r.randrange(32) if wide else r.randint(low, high + 1 - side_set.count)
     config.jmp_pin = r.choice(stim or [0])
@@ -176,6 +196,7 @@ def slow_case(seed, mode, cycles=48):
     tx = [random_word(r, op) for _ in range(r.randint(0, 4))]
     case.program, case.config = build_program(r, ops, side_set, wrap_target, wrap_top), config
     s = start_session(case.program, config, dirs, tx)
+    s.block.restart_clock_dividers()  # skip the first cycle
     stim_mask = sum(1 << n for n in stim)
 
     inputs, acts, level = [], [], 0
@@ -185,7 +206,7 @@ def slow_case(seed, mode, cycles=48):
         st, latch = s.sm.state, s.block.state.output_values
         levels = len(st.transmit_fifo) | len(st.receive_fifo) << 4
         pins = latch & st.pin_directions & USABLE & ~stim_mask
-        return [st.program_counter, levels, latch & CHIP_PINS, st.pin_directions & CHIP_PINS, pins]
+        return [st.program_counter, levels, latch & CHIP_PINS, st.pin_directions & CHIP_PINS, pins, s.irq_flags]
 
     for i in range(cycles):
         if s.sm.exec_opcode is not None and disassemble(s.sm.exec_opcode, side_set).startswith(".word"):
@@ -201,12 +222,19 @@ def slow_case(seed, mode, cycles=48):
         if s.sm.state.receive_fifo and r.random() < 0.15:
             popped = s.sm.pop_rx()
             act[0] |= 2
-        if len(s.sm.state.transmit_fifo) < 4 and r.random() < 0.15:
+        if len(s.sm.state.transmit_fifo) < s.sm.tx_depth and r.random() < 0.15:
             act = [act[0] | 1, random_word(r, op)]
             s.sm.push_tx(act[1])
+        if more and r.random() < 0.2:
+            flags = r.getrandbits(8) & r.getrandbits(8)
+            on = r.random() < 0.4
+            act[0] |= flags << (16 if on else 8)
+            for n in range(8):
+                if flags >> n & 1:
+                    s.set_irq_flag(n, on)
         ins = s.sm.active_instruction()
         settle(s)
-        if not s.step():
+        if not slow_step(s):
             rows.append(here + [0])  # without what was about to be done in this cycle
             break
         rows.append(here + [popped])
@@ -216,8 +244,10 @@ def slow_case(seed, mode, cycles=48):
     else:
         rows.append(row() + [0])
     case.rows = rows
-    case.masks = (31, 255, CHIP_PINS, CHIP_PINS, 0 if wide else USABLE & ~stim_mask, M)
+    case.masks = (31, 255, CHIP_PINS, CHIP_PINS, 0 if wide else USABLE & ~stim_mask, 255, M)
     final = not s.sm.delay_left and s.sm.exec_opcode is None and len(inputs) == cycles
+    # Reading the registers needs both FIFOs, and an IRQ WAIT that has yet to end would hold it up
+    final = final and config.fifo_join == "none" and s.sm.state.irq_wait_opcode is None
     case.final = final_state(s) if final else None
     c = config
     regs = (c.init_x, c.init_y, c.init_isr, c.init_osr or None)
@@ -345,7 +375,7 @@ def unpack(case, line):
     if case.mode == "fast":
         rows = [[v >> k & 0xFFFF] for v in values for k in (0, 16)]
     else:
-        rows = [list(values[i:i + 6]) for i in range(0, len(values), 6)]
+        rows = [list(values[i:i + 7]) for i in range(0, len(values), 7)]
     return rows, None if final == "-" else [int(v, 16) for v in final.split(",")]
 
 

@@ -64,6 +64,9 @@ def prepare(ops, regs, dirs, stim_mask):
 
 
 def configure(start, execctrl, shiftctrl, pinctrl, bypass):
+    # OUT_STICKY would repeat the latest write of prepare(). One that INLINE_OUT_EN holds back ends that.
+    mem32[EXECCTRL] = 31 << 12 | 3 << 17
+    ex(0xA003)  # mov pins, null
     mem32[SHIFTCTRL], mem32[EXECCTRL], mem32[BYPASS] = shiftctrl, execctrl, bypass
     ex(start)
     mem32[PINCTRL] = pinctrl
@@ -122,6 +125,7 @@ def _slow(buf: ptr32, inputs: ptr32, acts: ptr32, prm: ptr32):
         buf[k + 2] = pio[15]
         buf[k + 3] = pio[16]
         buf[k + 4] = sio[1]
+        buf[k + 5] = pio[12]
         if i == n:
             break
         sio[4] = inputs[i]
@@ -129,12 +133,15 @@ def _slow(buf: ptr32, inputs: ptr32, acts: ptr32, prm: ptr32):
         if a & 1:
             pio[4] = acts[2 * i + 1]
         if a & 2:
-            buf[k + 5] = pio[8]
+            buf[k + 6] = pio[8]
+        if a >> 8:
+            pio[12] = (a >> 8) & 255
+            pio[13] = a >> 16
         if i == 0:
             t0 = tim[0]
             pio[0] = 0x101
         i += 1
-        k += 6
+        k += 7
     pio[0] = 0
 
 
@@ -190,7 +197,7 @@ def slow(ops, regs, dirs, start, stim_mask, ctrls, tx, inputs, acts, final, firs
     for v in tx:
         mem32[TXF0] = v
     mem32[CLKDIV] = (MHZ * period) << 16
-    buf, a, b, p = words(6 * (n + 1)), array.array("I", inputs), array.array("I", acts), params(n, first, period)
+    buf, a, b, p = words(7 * (n + 1)), array.array("I", inputs), array.array("I", acts), params(n, first, period)
     irq = machine.disable_irq()
     _slow(buf, a, b, p)
     machine.enable_irq(irq)

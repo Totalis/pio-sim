@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from pioemu import (
@@ -25,6 +25,7 @@ from pioemu import (
     ShiftRegister,
     State,
     StateMachineConfig,
+    StateMachineControl,
 )
 
 from .pioasm import Instruction, Program, disassemble
@@ -32,6 +33,8 @@ from .pioasm import Instruction, Program, disassemble
 MAX_TRACE = 200_000  # cycles kept for the waveform and the trace
 MAX_HISTORY = 100_000  # cycles that can be stepped back; each takes over 1 KB
 MASK32 = 0xFFFFFFFF
+
+FIFO_JOINS = ("none", "tx", "rx")
 
 
 @dataclass
@@ -52,6 +55,13 @@ class SMConfig:
     push_threshold: int = 32
     autopull: bool = False
     pull_threshold: int = 32
+    fifo_join: str = "none"  # "tx" or "rx" gives that FIFO all 8 words, and leaves the other without any
+    status_sel: int = 0  # FIFO that MOV from STATUS looks at: 0 = TX, 1 = RX
+    status_n: int = 0  # STATUS is all ones while that FIFO has fewer words than this, otherwise 0
+    out_sticky: bool = False  # repeat the latest OUT, MOV or SET write to the pins on every cycle
+    inline_out_en: bool = False  # OUT and MOV only write to the pins if data bit out_en_sel is 1
+    out_en_sel: int = 0
+    clock_divider: float = 1.0
     start_pc: int = 0
     outputs_init: bool = True  # pins mapped to OUT/SET/side-set start as outputs
     init_x: int = 0
@@ -69,6 +79,15 @@ class SMConfig:
             if hasattr(c, k):
                 setattr(c, k, type(getattr(c, k))(v))
         return c
+
+
+# Settings that only matter when the program starts. The others can be changed while it runs.
+STARTUP_SETTINGS = ("start_pc", "outputs_init", "init_x", "init_y", "init_isr", "init_osr")
+
+
+def round_divider(value: float) -> float:
+    """The nearest clock divider that the hardware has: it counts in 1/256."""
+    return round(min(65536.0, max(1.0, value)) * 256) / 256
 
 
 @dataclass
@@ -141,6 +160,7 @@ class Snapshot(NamedTuple):
 
     block: BlockState
     tx_pos: Tuple[int, ...]  # of each state machine
+    configs: Tuple[SMConfig, ...]
 
 
 class TraceEntry(NamedTuple):
@@ -154,7 +174,18 @@ class TraceEntry(NamedTuple):
     stalled: bool
     delay: int = 0  # k for the k-th delay cycle of the instruction, 0 for the instruction's own cycle
     delay_total: int = 0  # the instruction's [delay] length
-    exec_opcode: Optional[int] = None  # set if it ran an instruction supplied by EXEC at ``pc``
+    exec_opcode: Optional[int] = None  # set if it ran an instruction supplied by EXEC at ``pc``, or by hand
+    irq: int = 0  # the IRQ flags after this cycle
+    idle: str = ""  # why the state machine did nothing: "divider", "stopped" or "restarting"
+    manual: bool = False  # ran an instruction that was entered by hand, see Machine.execute()
+    interrupted: Optional["TraceEntry"] = None  # for a manual one: what the program was doing
+
+
+_IDLE = {Activity.NOT_CLOCKED: "divider", Activity.STOPPED: "stopped", Activity.RESTARTING: "restarting"}
+
+
+def _is_irq_wait(opcode: int) -> bool:
+    return opcode & 0xE060 == 0xC020
 
 
 def rotate_right(value: int, count: int) -> int:
@@ -179,7 +210,7 @@ class Machine:
         self.session = session
         self.number = number
         self.program = program
-        self.config = config  # takes effect at the next reset of the session
+        self.config = config  # use configure() to change it while the program runs
         self.tx_queue: List[int] = []
         self.auto_feed = True
         self.auto_drain = True
@@ -198,6 +229,14 @@ class Machine:
             auto_push=c.autopush,
             pull_threshold=c.pull_threshold,
             push_threshold=c.push_threshold,
+            fifo_join_tx=c.fifo_join == "tx",
+            fifo_join_rx=c.fifo_join == "rx",
+            status_sel=c.status_sel,
+            status_n=c.status_n,
+            out_sticky=c.out_sticky,
+            inline_out_en=c.inline_out_en,
+            out_en_sel=c.out_en_sel,
+            clock_divider=c.clock_divider,
             shift_isr_right=c.shift_isr_right,
             shift_osr_right=c.shift_osr_right,
             in_base=c.in_base,
@@ -254,6 +293,19 @@ class Machine:
         return self.session.block.state.configs[self.number].receive_fifo_depth
 
     @property
+    def control(self) -> StateMachineControl:
+        return self.session.block.state.controls[self.number]
+
+    @property
+    def enabled(self) -> bool:
+        return self.control.enabled
+
+    @property
+    def clocked_in(self) -> int:
+        """Cycles that the clock divider skips before the state machine runs again."""
+        return max(0, self.control.clocked_at - self.session.clock)
+
+    @property
     def exec_opcode(self) -> Optional[int]:
         """The instruction supplied by OUT EXEC or MOV EXEC that runs next, if any."""
         return self.state.exec_opcode
@@ -265,46 +317,59 @@ class Machine:
 
     @property
     def delay_total(self) -> int:
-        return self.trace[-1].delay_total if self.trace else 0
+        occupant = self._occupant(self.state)
+        return max(occupant.delay_total if occupant else 0, self.delay_left)
+
+    def _occupant(self, state: State) -> Optional[TraceEntry]:
+        """The latest entry of what the state machine is busy with. This leaves out instructions
+        entered by hand, except for an IRQ WAIT that still waits in ``state``."""
+        e = self.trace[-1] if self.trace else None
+        while e and e.manual and not (state.irq_wait_opcode is not None and _is_irq_wait(e.exec_opcode)):
+            e = e.interrupted
+        return e
 
     def _instruction(self, pc: int, supplied: Optional[int]) -> Optional[Instruction]:
-        """The instruction at ``pc``, or the one that it supplied through EXEC."""
-        if not 0 <= pc < len(self.program):
-            return None
-        own = self.program.instructions[pc]
+        """The instruction at ``pc``, or the one supplied there through EXEC or by hand."""
+        own = self.program.instructions[pc] if 0 <= pc < len(self.program) else None
         if supplied is None:
             return own
-        return Instruction(pc, supplied, own.line, disassemble(supplied, self.program.side_set))
+        return Instruction(pc, supplied, own.line if own else 0, disassemble(supplied, self.program.side_set))
 
-    def _last_instruction(self) -> Optional[Instruction]:
-        return self._instruction(self.trace[-1].pc, self.trace[-1].exec_opcode) if self.trace else None
+    def _occupying_instruction(self) -> Optional[Instruction]:
+        e = self._occupant(self.state)
+        return self._instruction(e.pc, e.exec_opcode) if e else None
 
     def current_instruction(self) -> Optional[Instruction]:
         """The next instruction to execute, or the IRQ WAIT that has yet to end."""
-        st = self.state
+        st, manual = self.state, self.control.direct_opcode
+        if manual is not None:
+            return self._instruction(st.program_counter, manual)
         if st.irq_wait_opcode is not None:
-            return self._last_instruction()
+            return self._occupying_instruction()
         if st.exec_opcode is not None:
-            return self._instruction(self.trace[-1].pc, st.exec_opcode)
+            return self._instruction(self._occupant(st).pc, st.exec_opcode)
         return self._instruction(st.program_counter, None)
 
     def active_instruction(self) -> Optional[Instruction]:
         """The instruction occupying the machine: the one whose delay is running, otherwise
         the next one to execute (PC)."""
-        return self._last_instruction() if self.delay_left else self.current_instruction()
+        delaying = self.delay_left and self.control.direct_opcode is None
+        return self._occupying_instruction() if delaying else self.current_instruction()
 
     def entry_text(self, e: TraceEntry) -> str:
         """The instruction a trace entry belongs to."""
         ins = self._instruction(e.pc, e.exec_opcode)
         if ins is None:
             return "?"
-        return ins.text if e.exec_opcode is None else "exec: " + ins.text
+        return ins.text if e.exec_opcode is None else ("manual: " if e.manual else "exec: ") + ins.text
 
     def reaches(self, addrs) -> bool:
         """Whether the next cycle executes the instruction at one of these addresses."""
-        st = self.state
+        st, c = self.state, self.control
+        if st.program_counter not in addrs or not c.enabled or c.restarting or c.direct_opcode is not None:
+            return False
         busy = st.delay_cycles or st.exec_opcode is not None or st.irq_wait_opcode is not None
-        return not busy and st.program_counter in addrs
+        return not busy and c.is_clocked(self.session.clock)
 
     def visible_pins(self, opcode: int) -> int:
         """Levels on the pins as this instruction would see them if it was executed next."""
@@ -337,10 +402,48 @@ class Machine:
             field = {"isr": "input_shift_register", "osr": "output_shift_register"}[name]
             self._modify(**{field: ShiftRegister(value, getattr(self.state, field).counter)})
 
+    # -- what the host can do while the program runs -------------------------- #
+    def configure(self, config: SMConfig):
+        """Change settings from the next cycle on, as the host would by writing to the registers.
+        Those in STARTUP_SETTINGS take effect at the next reset. Before the first cycle there is
+        nothing to preserve, so then this resets. Stepping back undoes a change."""
+        session, old, self.config = self.session, self._block_config(), config
+        if session.clock == 0:
+            running = self.enabled
+            session.reset()
+            self.set_running(running)
+            return
+        new = self._block_config()
+        if new.clock_divider != old.clock_divider:
+            session.block.set_clock_divider(self.number, new.clock_divider)
+        changes = {
+            f.name: getattr(new, f.name)
+            for f in fields(new)
+            if f.name != "clock_divider" and getattr(new, f.name) != getattr(old, f.name)
+        }
+        if changes:
+            session.block.configure(self.number, **changes)
+        session._update_sync_bypass()
+
+    def set_running(self, on: bool):
+        """Start or stop the state machine, like pio_sm_set_enabled()."""
+        (self.session.block.start if on else self.session.block.stop)(self.number)
+        self.session.halted = None
+
+    def restart(self):
+        """Clear the state that a program cannot reach, like pio_sm_restart(). PC, X and Y remain."""
+        self.session.block.restart(self.number)
+        self.session.halted = None
+
+    def execute(self, opcode: int):
+        """Run an instruction in the next cycle, even when stopped, like pio_sm_exec()."""
+        self.session.block.execute(self.number, opcode)
+        self.session.halted = None
+
     # -- stepping -------------------------------------------------------------- #
     def _feed(self):
         """Move words from the feed queue to the TX FIFO, as far as they fit."""
-        if self.auto_feed:
+        if self.auto_feed and not self.control.clearing_fifos:
             while self.tx_pos < len(self.tx_queue) and self.push_tx(self.tx_queue[self.tx_pos]):
                 self.tx_pos += 1
 
@@ -348,29 +451,45 @@ class Machine:
         """Add what the state machine did during a cycle to the trace, and log what it sent."""
         done = cycle.state_machines[self.number]
         before, after = cycle.before.state_machines[self.number], cycle.after.state_machines[self.number]
-        last = self.trace[-1] if self.trace else None
+        activity = done.activity
+        occupant = self._occupant(before)
+        direct = cycle.before.controls[self.number].direct_opcode is not None
+        idle = _IDLE.get(activity, "")
+        pc, supplied, manual, interrupted = before.program_counter, before.exec_opcode, False, None
+        stalled = activity in (Activity.STALLED, Activity.IRQ_WAIT)
         delay, delay_total = 0, after.delay_cycles
-        if done.activity is Activity.DELAY:
-            pc, supplied, delay_total = last.pc, last.exec_opcode, last.delay_total
-            delay = delay_total - after.delay_cycles
-        elif done.activity is Activity.IRQ_WAIT:
-            pc, supplied = last.pc, last.exec_opcode
-        else:
-            supplied = before.exec_opcode
-            pc = last.pc if done.address is None else done.address
+        if direct:
+            supplied, manual, interrupted, delay_total = done.opcode, True, occupant, 0
+        elif idle == "restarting":
+            supplied, delay_total = None, 0
+        elif idle or activity in (Activity.DELAY, Activity.IRQ_WAIT):  # part of an earlier instruction
+            if occupant:
+                pc, supplied = occupant.pc, occupant.exec_opcode
+                manual, interrupted = occupant.manual, occupant.interrupted
+            if idle and occupant:
+                stalled, delay, delay_total = occupant.stalled, occupant.delay, occupant.delay_total
+            elif activity is Activity.DELAY:
+                delay_total = max(occupant.delay_total if occupant else 0, before.delay_cycles)
+                delay = delay_total - after.delay_cycles
+        elif done.address is None and occupant:  # supplied by EXEC
+            pc = occupant.pc
         self.trace.append(
             TraceEntry(
-                clock=cycle.before.clock,
-                cycles=1,
-                pc=pc,
-                pins=after.pin_values,
-                dirs=after.pin_directions,
-                x=after.x_register,
-                y=after.y_register,
-                stalled=done.activity in (Activity.STALLED, Activity.IRQ_WAIT),
-                delay=delay,
-                delay_total=delay_total,
-                exec_opcode=supplied,
+                cycle.before.clock,
+                1,
+                pc,
+                after.pin_values,
+                after.pin_directions,
+                after.x_register,
+                after.y_register,
+                stalled,
+                delay,
+                delay_total,
+                supplied,
+                after.irq_flags,
+                idle,
+                manual,
+                interrupted,
             )
         )
         if self.auto_drain:
@@ -389,6 +508,10 @@ class Machine:
         """(source line, message) for program/config mismatches."""
         c = self.config
         out: List[Tuple[int, str]] = []
+        if c.fifo_join == "rx" and c.autopull:
+            out.append((0, "Autopull never gets a word: the FIFOs are joined for RX"))
+        if c.fifo_join == "tx" and c.autopush:
+            out.append((0, "Autopush always stalls: the FIFOs are joined for TX"))
         for ins in self.program.instructions:
             op, low = ins.opcode, ins.opcode & 0xFF
             major = (op >> 13) & 7
@@ -401,6 +524,13 @@ class Machine:
                 bits = low & 0x1F or 32
                 if bits > c.out_count:
                     out.append((ins.line, f"OUT PINDIRS writes {bits} bit(s) but OUT pin count is {c.out_count}"))
+            if major == 4 and low & 0x20:  # that blocks
+                if low & 0x80 and c.fifo_join == "rx":
+                    out.append((ins.line, "PULL never gets a word: the FIFOs are joined for RX"))
+                if not low & 0x80 and c.fifo_join == "tx":
+                    out.append((ins.line, "PUSH always stalls: the FIFOs are joined for TX"))
+            if major == 5 and low & 7 == 5 and c.status_n == 0:
+                out.append((ins.line, "STATUS is always 0, because its level is set to 0"))
             if major == 7 and dest in (0, 4):
                 val = low & 0x1F
                 if val >> c.set_count:
@@ -437,6 +567,7 @@ class Session:
             m._clear_run()
             if m.config.outputs_init:
                 directions |= m.output_pins()
+        self._sync_bypass = self.sm.config.sync_bypass
         self.block = PioBlock(
             self.sm.program.opcodes or [0],  # step() does not run an empty program
             {m.number: m._block_config() for m in self.machines},
@@ -445,8 +576,15 @@ class Session:
                 pin_directions=directions,
                 state_machines={m.number: m._initial_state() for m in self.machines},
             ),
-            input_sync_bypass=self.sm.config.sync_bypass,
+            input_sync_bypass=self._sync_bypass,
         )
+
+    def _update_sync_bypass(self):
+        """Continue with another setting for the input synchronizers, which PioBlock keeps outside of its state."""
+        if self.sm.config.sync_bypass != self._sync_bypass:
+            self._sync_bypass = self.sm.config.sync_bypass
+            st = self.block.state
+            self.block = PioBlock(st.opcodes, st.configs, initial_state=st, input_sync_bypass=self._sync_bypass)
 
     # -- accessors --------------------------------------------------------- #
     @property
@@ -457,6 +595,15 @@ class Session:
     @property
     def clock(self) -> int:
         return self.block.state.clock
+
+    # -- IRQ flags --------------------------------------------------------- #
+    @property
+    def irq_flags(self) -> int:
+        return self.block.state.irq_flags
+
+    def set_irq_flag(self, flag: int, on: bool):
+        """Set or clear one of the eight flags, as the host can."""
+        (self.block.set_irq_flags if on else self.block.clear_irq_flags)(1 << flag)
 
     # -- external inputs -------------------------------------------------- #
     def _latest(self, pin: int):
@@ -575,7 +722,9 @@ class Session:
         if not self.sm.program:
             self.halted = "There is no program to run"
             return False
-        now = Snapshot(self.block.state, tuple(m.tx_pos for m in self.machines))
+        now = Snapshot(
+            self.block.state, tuple(m.tx_pos for m in self.machines), tuple(m.config for m in self.machines)
+        )
         for m in self.machines:
             m._feed()
         try:
@@ -594,8 +743,11 @@ class Session:
 
     def _restore(self, snapshot: Snapshot):
         self.block.state = snapshot.block
-        for m, tx_pos in zip(self.machines, snapshot.tx_pos):
+        for m, tx_pos, config in zip(self.machines, snapshot.tx_pos, snapshot.configs):
             m.tx_pos = tx_pos
+            if config is not m.config:
+                m.config = replace(config, **{k: getattr(m.config, k) for k in STARTUP_SETTINGS})
+        self._update_sync_bypass()
 
     def _trim(self):
         if len(self.history) > MAX_HISTORY:
@@ -619,6 +771,24 @@ class Session:
                 ev.pop()
         self._apply_inputs()
         return True
+
+    def step_instruction(self, limit: int = 20_000) -> bool:
+        """Finish what is in progress, then execute the next instruction including its delay, and the
+        rest of its last period if there is a clock divider. False if that takes over ``limit`` cycles."""
+        m, end = self.sm, self.clock + limit
+        if not m.enabled or m.control.direct_opcode is not None:
+            self.step()
+            return True
+
+        def finish() -> bool:
+            while m.delay_left or m.clocked_in:
+                if self.clock >= end:
+                    return False
+                if not self.step():
+                    break
+            return True
+
+        return finish() and (not self.step() or finish())
 
     def run_cycles(self, n: int, breakpoints=frozenset()) -> str:
         """Run until ``n`` more cycles elapse, a breakpoint or a halt.

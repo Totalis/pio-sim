@@ -120,11 +120,25 @@ def test_drivers_via_ui_and_stop(win):
     assert 3 not in win.session.drivers
 
 
-def test_config_change_resets_and_applies(win):
-    win._load_example("SPI master (loopback)")
+def test_config_change_applies_without_a_reset(win):
     win._step_once()
-    win.config.autopush.setChecked(False)
-    assert win.session.sm.config.autopush is False and len(win.session.sm.trace) == 0
+    win.config.autopush.setChecked(True)
+    assert win.session.sm.config.autopush and win.session.clock == 1
+    assert "from clock 1" in win.status_msg.text()
+    win._step_back()
+    assert not win.session.sm.config.autopush and not win.config.autopush.isChecked()
+    assert "undid" in win.status_msg.text()
+
+
+def test_startup_settings_wait_for_a_reset(win):
+    win._step_once()
+    win.config.init_x.setValue(7)
+    assert win.session.clock == 1 and win.session.sm.state.x_register == 0
+    assert "next reset" in win.status_msg.text()
+    win._reset()
+    assert win.session.sm.state.x_register == 7
+    win.config.init_x.setValue(8)  # nothing has run, so this can apply at once
+    assert win.session.sm.state.x_register == 8
 
 
 def test_save_roundtrips_sim_header(win, tmp_path):
@@ -685,3 +699,96 @@ def test_zoomed_out_waveform_still_shows_every_pulse(win, app):
         assert any(c.green() > 100 and c.green() > c.red() + 40 for c in column), pulse
     quiet = img.pixelColor(int(canvas.x_of(50) * ratio), y)
     assert quiet.green() < 60
+
+
+def test_irq_flags_are_shown_and_can_be_clicked(win):
+    win._load_source("irq wait 3\nset x, 1\nwait 1 irq 5\nset x, 2\nself: jmp self\n")
+    for _ in range(4):
+        win._step_once()
+    buttons = win.irq_flags.buttons
+    assert [n for n, b in enumerate(buttons) if b.isChecked()] == [3]
+    assert "waits until it is cleared" in win.hint_lbl.text()
+    buttons[3].click()
+    assert win.session.irq_flags == 0 and "proceeds" in win.hint_lbl.text()
+    for _ in range(4):
+        win._step_once()
+    assert win.session.sm.state.x_register == 1 and "needs 1" in win.hint_lbl.text()
+    buttons[5].click()
+    assert "satisfied" in win.hint_lbl.text()
+    win._step_once()
+    win._step_once()
+    assert win.session.sm.state.x_register == 2 and win.session.irq_flags == 0
+    irq = win.trace.model_.index(1, 8)
+    assert irq.data() == "3"
+
+
+def test_stop_restart_and_execute(win):
+    win._load_source("again: set x, 1 [3]\njmp again\n")
+    win._step_once()
+    win.b_enable.click()
+    assert win.status_chip.text() == "STOPPED" and win.b_enable.text() == "Start SM"
+    for text in ("set y, 9", "jmp again"):  # which uses a label
+        win.exec_entry.setText(text)
+        win.b_exec.click()
+        assert text.split()[0] in win.next_lbl.text() and "by hand" in win.next_lbl.text()
+        win._step_once()
+    st = win.session.sm.state
+    assert (st.y_register, st.program_counter, st.delay_cycles) == (9, 0, 3)
+    win.b_restart.click()
+    assert win.session.sm.state.delay_cycles == 0
+    win.b_enable.click()
+    win._step_once()
+    notes = [win.trace.model_.index(r, 9).data() for r in range(win.trace.model_.rowCount())]
+    assert notes == ["+3 delay", "", "", "restarting"]
+    assert win.trace.model_.index(1, 4).data() == "manual: set y, 9"
+    win.exec_entry.setText("jmp nowhere")
+    win.b_exec.click()
+    assert "nowhere" in win.status_msg.text() and win.session.sm.control.direct_opcode is None
+
+
+def test_trace_leaves_out_what_the_clock_divider_skips(win, app):
+    win._load_source("; @sim clock_divider=4\nset x, 1 [1]\nset x, 2\n")
+    win._step_instruction()
+    assert win.session.clock == 8 and win.session.sm.state.program_counter == 1
+    assert win.clock_lbl.text() == "clock 8" and "clock 8 " in win.pc_status.text()
+    win._step_instruction()
+    assert win.session.clock == 12
+    model = win.trace.model_
+    assert [[model.index(r, c).data() for c in (1, 2, 9)] for r in range(model.rowCount())] == [
+        [0, 4, "+1 delay"], [4, 4, "delay 1/1"], [8, 4, ""]
+    ]
+    win._step_back()
+    assert "continues in 1 cycle<" in win.hint_lbl.text()
+    for _ in range(4):
+        win._step_back()
+    assert model.rowCount() == 2
+    app.processEvents()
+
+
+def test_new_settings_round_trip_through_the_panel_and_the_file(win, tmp_path):
+    win.config.fifo_join.setCurrentIndex(1)
+    win.config.status_sel.setCurrentIndex(1)
+    win.config.status_n.setValue(3)
+    win.config.out_sticky.setChecked(True)
+    win.config.inline_out_en.setChecked(True)
+    win.config.out_en_sel.setValue(7)
+    win.config.divider.setValue(135.6336)
+    header = simfile.format_header(win._current_setup())
+    assert "clock_divider=135.6328125" in header and "fifo_join=tx" in header
+    win.path = str(tmp_path / "a.pio")
+    win._save()
+    config = win.session.sm.config
+    win._load_example("Blink (FIFO-controlled)")
+    win.open_path(str(tmp_path / "a.pio"))
+    assert win.session.sm.config == config
+    assert win.config.to_config(config) == config
+    assert win.tx_view.depth == 8 and win.rx_view.depth == 0
+    win.grab()  # paints both
+
+
+def test_editing_a_setting_in_the_source_does_not_reset(win):
+    win._load_source("; @sim out_base=1\nnop\n")
+    win._step_once()
+    win.editor.setPlainText("; @sim out_base=2\nnop\n")
+    win._assemble()
+    assert win.session.clock == 1 and win.session.sm.config.out_base == 2 == win.config.out_base.value()

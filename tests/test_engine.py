@@ -1,8 +1,11 @@
 import pytest
 
-from pio_sim import engine
+import random
+from dataclasses import replace
+
+from pio_sim import engine, simfile
 from pio_sim.engine import SMConfig, Session, Wave
-from pio_sim.pioasm import Program, assemble
+from pio_sim.pioasm import AsmError, Program, assemble, assemble_instruction
 from tests.test_pioasm import BLINK, UART_TX, WS2812
 
 
@@ -727,3 +730,258 @@ def test_clock_driver_edges_match_its_levels():
             for t0 in range(12):
                 changes = [t for t in range(t0 + 1, t0 + 30) if w.level(t) != w.level(t - 1)]
                 assert w.edges(t0, t0 + 29) == changes, (period, phase, t0)
+
+
+# -- settings, IRQ flags and controls ------------------------------------------------------- #
+
+
+def change(s, **settings):
+    s.sm.configure(replace(s.sm.config, **settings))
+
+
+def test_clock_divider():
+    s = make("set pins, 1 [1]\nset pins, 0\n", clock_divider=2.5)
+    s.run_cycles(30)
+    # The fractional part takes effect from the third period on: 2, 2, 3, 2, 3, ...
+    assert [t.clock for t in s.sm.trace if not t.idle] == [0, 2, 4, 7, 9, 12, 14, 17, 19, 22, 24, 27, 29]
+    assert pin_edges(s)[:4] == [(0, 1), (4, 0), (7, 1), (12, 0)]
+    assert [(t.delay, t.delay_total) for t in s.sm.trace[:4]] == [(0, 1), (0, 1), (1, 1), (1, 1)]
+
+
+def test_joined_fifos():
+    s = make("nop", fifo_join="tx")
+    assert all(s.sm.push_tx(n) for n in range(8)) and not s.sm.push_tx(8)
+    assert (s.sm.tx_depth, s.sm.rx_depth) == (8, 0)
+    s = make("in null, 32", fifo_join="rx", autopush=True)
+    s.sm.auto_drain = False
+    s.run_cycles(10)
+    assert len(s.sm.state.receive_fifo) == 8 and s.sm.trace[-1].stalled
+
+
+def test_mov_status():
+    s = make("mov x, status\n", status_sel=0, status_n=2)
+    s.step()
+    assert s.sm.state.x_register == 0xFFFFFFFF
+    s.sm.push_tx(1)
+    s.sm.push_tx(1)
+    s.step()
+    assert s.sm.state.x_register == 0
+
+
+def test_out_sticky_ends_the_effect_of_a_side_set():
+    src = ".side_set 1 opt\nset pins, 0\nnop side 1\nnop\nnop\n"
+    plain, sticky = make(src), make(src, out_sticky=True)
+    for s in (plain, sticky):
+        s.run_cycles(4)
+    assert [t.pins & 1 for t in plain.sm.trace] == [0, 1, 1, 1]
+    assert [t.pins & 1 for t in sticky.sm.trace] == [0, 1, 0, 0]
+
+
+def test_inline_out_en():
+    s = make("out pins, 2\n", out_count=1, inline_out_en=True, out_en_sel=1, init_osr=0b10_01_11)
+    s.run_cycles(3)
+    assert [t.pins & 1 for t in s.sm.trace] == [1, 1, 0]
+
+
+def test_settings_change_from_the_current_cycle_and_are_undone_by_stepping_back():
+    s = make("set pins, 1\nset pins, 0\n", outputs_init=False)
+    s.block.state = replace(s.block.state, pin_directions=3)
+    s.run_cycles(2)
+    change(s, set_base=1, clock_divider=2, init_x=9)
+    s.run_cycles(3)
+    assert [t.pins & 3 for t in s.sm.trace] == [1, 0, 2, 2, 0] and s.clock == 5
+    while s.clock > 2:
+        s.step_back()
+    assert s.sm.config.set_base == 1  # made at clock 2, so it is still there
+    s.step_back()
+    c = s.sm.config
+    assert (c.set_base, c.clock_divider, c.init_x) == (0, 1, 9)  # but what is for the next reset stays
+    s.run_cycles(3)
+    assert [t.pins & 3 for t in s.sm.trace] == [1, 0, 1, 0]
+
+
+def test_sync_bypass_can_change_while_running():
+    s = make("in pins, 1\n", outputs_init=False)
+    s.run_cycles(5)
+    s.set_input(0, 1)
+    assert s.sm.visible_pins(0x4001) == 0
+    s.step()
+    change(s, sync_bypass=1)
+    assert s.sm.visible_pins(0x4001) == 1
+    s.step_back()
+    assert s.sm.config.sync_bypass == 0 and s.sm.visible_pins(0x4001) == 0
+
+
+def test_joining_the_fifos_empties_them():
+    s = make("nop")
+    s.sm.push_tx(1)
+    s.step()
+    change(s, fifo_join="tx")
+    s.step()
+    assert not s.sm.state.transmit_fifo and s.sm.tx_depth == 8
+
+
+def test_irq_flags_by_hand():
+    s = make("wait 1 irq 2\nirq wait 6\nset x, 1\n")
+    s.run_cycles(3)
+    assert s.sm.trace[-1].stalled
+    s.set_irq_flag(2, True)
+    s.run_cycles(3)
+    assert s.irq_flags == 1 << 6 and s.sm.trace[-1].stalled and s.sm.trace[-1].irq == 1 << 6
+    s.set_irq_flag(6, False)
+    s.run_cycles(3)
+    assert s.sm.state.x_register == 1
+    while s.clock > 4:
+        s.step_back()
+    assert s.irq_flags == 0
+
+
+def test_stop_and_start():
+    s = make("set x, 1 [3]\nset x, 2\n")
+    s.run_cycles(2)
+    s.sm.set_running(False)
+    s.run_cycles(5)
+    assert s.sm.delay_left == 2 and {t.idle for t in s.sm.trace[2:]} == {"stopped"}
+    s.sm.set_running(True)
+    s.step()
+    assert (s.sm.trace[-1].delay, s.sm.trace[-1].delay_total) == (2, 3)
+
+
+def test_instruction_by_hand_leaves_the_program_as_it_was():
+    s = make("set x, 1 [3]\nset x, 2\n")
+    s.run_cycles(2)
+    s.sm.execute(assemble_instruction("set y, 7 [5]", s.sm.program))
+    assert s.sm.current_instruction().text == "set y, 7 [5]"
+    s.step()
+    assert s.sm.state.y_register == 7 and s.sm.entry_text(s.sm.trace[-1]) == "manual: set y, 7 [5]"
+    s.step()
+    assert (s.sm.trace[-1].pc, s.sm.trace[-1].delay, s.sm.trace[-1].delay_total) == (0, 2, 3)
+
+
+def test_irq_wait_by_hand_is_what_the_machine_waits_for():
+    s = make("set x, 1 [3]\nset x, 2\n")
+    s.run_cycles(2)
+    s.sm.execute(assemble_instruction("irq wait 1", s.sm.program))
+    s.run_cycles(3)
+    assert s.sm.trace[-1].stalled and s.sm.entry_text(s.sm.trace[-1]) == "manual: irq wait 1"
+    s.set_irq_flag(1, False)
+    s.run_cycles(3)
+    e = s.sm.trace[-1]
+    assert (e.manual, e.pc, e.delay_total) == (False, 0, 3) and e.delay
+
+
+def test_jumping_by_hand_gets_a_halted_program_going():
+    s = make("jmp 1\njmp 1\n")
+    s.sm.set_register("y", 5)
+    s.sm.execute(assemble_instruction(".word 5", s.sm.program))  # jmp 5, which is outside of the program
+    s.run_cycles(3)
+    assert s.halted
+    s.sm.execute(assemble_instruction("jmp 0", s.sm.program))
+    assert s.run_cycles(3) == "done" and s.sm.state.program_counter == 1
+
+
+def test_restart_keeps_the_pc():
+    s = make("in y, 4\nset x, 3 [9]\nnop\n")
+    s.run_cycles(4)
+    s.sm.restart()
+    s.step()
+    st = s.sm.state
+    assert (st.program_counter, st.x_register, st.delay_cycles, st.input_shift_register.counter) == (2, 3, 0, 0)
+    assert s.sm.trace[-1].idle == "restarting"
+
+
+def test_step_instruction():
+    s = make("set x, 1 [2]\nset x, 2\n", clock_divider=3)
+    s.step()
+    assert s.step_instruction() and s.sm.state.x_register == 2 and s.clock == 12
+    s = make("nop [31]\n", clock_divider=60000)
+    assert not s.step_instruction(1000) and s.clock == 1000
+    s.sm.set_running(False)
+    assert s.step_instruction() and s.clock == 1001
+
+
+def test_breakpoints_wait_for_the_clock_divider():
+    s = make("nop\nset x, 1\n", clock_divider=4)
+    assert s.run_cycles(20, {1}) == "breakpoint" and s.clock == 4
+
+
+@pytest.mark.parametrize(
+    "text, opcode",
+    [
+        ("set x, 5 side 1", 0xF025),
+        ("jmp loop side 0", 0x0001),
+        ("out pins, N side 1 ; note", 0x7003),
+        ("0xE021", 0xE021),
+        (".word 1", 1),
+    ],
+)
+def test_assemble_instruction(text, opcode):
+    program = assemble(".side_set 1\n.define N 3\nnop side 1\nloop: nop side 1").program
+    assert assemble_instruction(text, program) == opcode
+
+
+@pytest.mark.parametrize("text", ["", "; x", "bogus", "jmp 9", ".wrap", "0x10000", "set x"])
+def test_assemble_instruction_reports_problems(text):
+    with pytest.raises(AsmError):
+        assemble_instruction(text, assemble("nop").program)
+
+
+def test_new_settings_in_the_header():
+    text = {"clock_divider": "15.624", "fifo_join": "RX", "status_n": "4", "out_sticky": "true", "status_sel": "1"}
+    setup, problems = simfile.parse(text)
+    c = setup.config
+    assert not problems and (c.clock_divider, c.fifo_join, c.status_n, c.out_sticky) == (15.625, "rx", 4, True)
+    header = simfile.format_header(setup)
+    assert "clock_divider=15.625" in header and "fifo_join=rx" in header
+    assert simfile.parse(assemble(header + "\nnop").sim_directives) == (setup, [])
+    bad = {"clock_divider": "0.5", "fifo_join": "both", "status_n": "16", "out_en_sel": "32"}
+    setup, problems = simfile.parse(bad)
+    assert len(problems) == 4 and setup.config == SMConfig()
+    assert len(simfile.parse({"clock_divider": "nan"})[1]) == 1
+
+
+def test_warnings_about_joined_fifos_and_status():
+    s = make("pull\npush\nmov x, status\npull noblock\n", fifo_join="rx", autopull=True)
+    assert [line for line, _ in s.sm.config_warnings()] == [0, 1, 3]
+    change(s, fifo_join="tx", autopull=False, autopush=True, status_n=1)
+    assert [line for line, _ in s.sm.config_warnings()] == [0, 2]
+
+
+def test_stepping_back_through_anything():
+    """Whatever is done in between steps, stepping back restores each cycle, and the trace agrees with the state."""
+    r = random.Random(5)
+    for _ in range(60):
+        ops = [r.choice([0xE021, 0xE342, 0xC021, 0xC042, 0x2041, 0x80A0, 0x8020, 0x6028, 0x60F0, 0x4061, 0xA305,
+                         0x0000 | r.randrange(4), r.randrange(0x10000)]) for _ in range(6)]
+        ops[-1] = 0x0000
+        s = make("nop\n" * 6, clock_divider=r.choice([1, 1, 2, 2.5]))
+        s.sm.program = Program(
+            [engine.Instruction(i, op, i + 1, engine.disassemble(op)) for i, op in enumerate(ops)], wrap_top=5)
+        s.reset()
+        s.sm.tx_queue = [r.getrandbits(32) for _ in range(9)]
+        seen = []
+        for _ in range(80):
+            k = r.randrange(14)
+            if k == 0:
+                s.sm.set_running(not s.sm.enabled)
+            elif k == 1:
+                s.sm.restart()
+            elif k == 2:
+                s.sm.execute(r.choice([0xE043, 0xC022, 0x80A0, 0x0003, 0x60F0, 0xC042, 0xA0E1]))
+            elif k == 3:
+                change(s, **r.choice([dict(fifo_join=r.choice(["none", "tx", "rx"])), dict(set_base=r.randrange(9)),
+                                      dict(clock_divider=r.choice([1, 2, 3.25])), dict(sync_bypass=r.randrange(9)),
+                                      dict(autopull=r.random() < 0.5, out_sticky=r.random() < 0.5)]))
+            elif k in (4, 5):
+                s.set_irq_flag(r.randrange(4), r.random() < 0.3)
+            before = (s.block.state, s.sm.config, s.sm.tx_pos, len(s.sm.trace))
+            if s.halted or not s.step():
+                break
+            seen.append(before)
+            e = s.sm.trace[-1]
+            assert (e.x, e.irq, e.clock) == (s.sm.state.x_register, s.irq_flags, s.clock - 1)
+            assert 0 <= e.delay <= e.delay_total
+            s.sm.entry_text(e), s.sm.active_instruction(), s.sm.current_instruction(), s.sm.delay_total
+        for state, config, tx_pos, length in reversed(seen):
+            assert s.step_back()
+            assert (s.block.state, s.sm.config, s.sm.tx_pos, len(s.sm.trace)) == (state, config, tx_pos, length)

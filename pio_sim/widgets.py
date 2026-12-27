@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
+    QPushButton,
     QSizePolicy,
     QSpinBox,
     QVBoxLayout,
@@ -23,7 +24,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme as T
-from .engine import SMConfig
+from .engine import FIFO_JOINS, SMConfig, round_divider
+from .simfile import format_divider
 
 
 class Card(QFrame):
@@ -201,28 +203,36 @@ class RegistersCard(Card):
 
 
 class FifoView(QWidget):
+    COLS, ROW_H = 4, 34
+
     def __init__(self, color: str, parent=None):
         super().__init__(parent)
         self.color = color
         self.items: List[int] = []
         self.depth = 4
-        self.setFixedHeight(34)
+        self.setFixedHeight(self.ROW_H)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     def set_items(self, items, depth: int):
         items = list(items)
         if (items, depth) != (self.items, self.depth):
             self.items, self.depth = items, depth
+            rows = max(1, (depth + self.COLS - 1) // self.COLS)
+            self.setFixedHeight(rows * (self.ROW_H + 6) - 6)
             self.update()
 
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         gap = 6
-        w = (self.width() - gap * (self.depth - 1)) / max(1, self.depth)
+        w = (self.width() - gap * (self.COLS - 1)) / self.COLS
         p.setFont(T.mono(9.5))
+        if not self.depth:
+            p.setPen(T.qc(T.FAINT))
+            p.drawText(self.rect(), Qt.AlignCenter, "none: its words are joined to the other FIFO")
         for i in range(self.depth):
-            r = QRectF(i * (w + gap), 0, w, self.height() - 1)
+            row, col = divmod(i, self.COLS)
+            r = QRectF(col * (w + gap), row * (self.ROW_H + gap), w, self.ROW_H - 1)
             if i < len(self.items):
                 p.setPen(QPen(T.qc(self.color), 1.2))
                 p.setBrush(T.qc(self.color, 40))
@@ -235,6 +245,43 @@ class FifoView(QWidget):
                 p.drawRoundedRect(r, 6, 6)
                 p.setPen(T.qc(T.FAINT))
                 p.drawText(r, Qt.AlignCenter, "empty")
+
+
+# --------------------------------------------------------------------------- #
+# IRQ flags
+# --------------------------------------------------------------------------- #
+
+
+class IrqFlags(QWidget):
+    """The eight IRQ flags of the block. Click one to set or clear it, as the host can."""
+
+    flagClicked = Signal(int, bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.buttons: List[QPushButton] = []
+        for n in range(8):
+            b = QPushButton(str(n))
+            b.setCheckable(True)
+            b.setFont(T.mono(10, True))
+            b.setMinimumWidth(24)
+            b.setStyleSheet(
+                f"QPushButton {{ padding: 4px 0; color: {T.DIM}; }}"
+                f"QPushButton:checked {{ background: {T.AMBER}; color: {T.BG}; border-color: {T.AMBER}; }}"
+            )
+            b.clicked.connect(lambda on, n=n: self.flagClicked.emit(n, on))
+            lay.addWidget(b, 1)
+            self.buttons.append(b)
+        self.set_flags(0)
+
+    def set_flags(self, flags: int):
+        for n, b in enumerate(self.buttons):
+            on = bool(flags >> n & 1)
+            b.setChecked(on)
+            b.setToolTip(f"IRQ flag {n} is {'set' if on else 'clear'}: click to {'clear' if on else 'set'} it")
 
 
 # --------------------------------------------------------------------------- #
@@ -405,6 +452,26 @@ class WordSpin(QDoubleSpinBox):
         return (QValidator.Acceptable if ok else QValidator.Invalid), text, pos
 
 
+class DividerSpin(QDoubleSpinBox):
+    """A clock divider, which the hardware has in steps of 1/256."""
+
+    wheelEvent = _leave_wheel_to_parent
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDecimals(8)
+        self.setRange(1, 65536)
+
+    def textFromValue(self, value):
+        return format_divider(value)
+
+    def valueFromText(self, text):
+        try:
+            return round_divider(float(text))
+        except ValueError:
+            return self.value()
+
+
 def format_pins(mask: int) -> str:
     """The pins in a mask, as in ``0, 4-7``."""
     pins = [n for n in range(32) if (mask >> n) & 1]
@@ -486,6 +553,13 @@ class ConfigPanel(QWidget):
             h.addStretch(1)
             return h
 
+        note = dim_label(
+            "Changes apply from the current cycle on, without a reset. As on the hardware, pins that you map then "
+            "keep their direction."
+        )
+        note.setWordWrap(True)
+        lay.addWidget(note)
+
         pins = Card("Pin mapping")
         self.in_base = spin(0, 31)
         self.out_base, self.out_count = spin(0, 31), spin(0, 32)
@@ -507,7 +581,12 @@ class ConfigPanel(QWidget):
         pins.body.addWidget(note)
         lay.addWidget(pins)
 
-        timing = Card("Input timing")
+        timing = Card("Timing")
+        self.divider = DividerSpin()
+        self.divider.setFixedWidth(110)
+        self.divider.setToolTip("Cycles of the system clock for each cycle of the state machine, in steps of 1/256")
+        self.divider.valueChanged.connect(self._emit)
+        timing.body.addLayout(row("Clock divider", self.divider))
         self.sync_bypass = PinListEdit()
         self.sync_bypass.setPlaceholderText("none")
         self.sync_bypass.setToolTip(
@@ -550,7 +629,36 @@ class ConfigPanel(QWidget):
         shift.body.addLayout(h)
         lay.addWidget(shift)
 
-        init = Card("Start-up")
+        fifo = Card("FIFOs and status")
+        self.fifo_join = ConfigCombo()
+        self.fifo_join.addItems(["TX 4, RX 4", "TX 8, no RX", "RX 8, no TX"])  # as in FIFO_JOINS
+        self.fifo_join.setToolTip("FJOIN_TX and FJOIN_RX. Changing it empties both FIFOs.")
+        self.fifo_join.currentIndexChanged.connect(self._emit)
+        self.status_sel = ConfigCombo()
+        self.status_sel.addItems(["TX", "RX"])
+        self.status_sel.currentIndexChanged.connect(self._emit)
+        self.status_n = spin(0, 15, "MOV from STATUS gives all ones while the FIFO has fewer words than this, otherwise 0")
+        fifo.body.addLayout(row("FIFO words", self.fifo_join))
+        fifo.body.addLayout(row("STATUS is ~0 if", self.status_sel, dim_label("has fewer than"), self.status_n, dim_label("words")))
+        lay.addWidget(fifo)
+
+        special = Card("Special OUT behaviour")
+        self.out_sticky = QCheckBox("Repeat the latest write on every cycle")
+        self.out_sticky.setToolTip("OUT_STICKY: writes the pins of the latest OUT, MOV or SET again on each cycle")
+        self.inline_out_en = QCheckBox("Write only if this data bit is 1:")
+        self.inline_out_en.setToolTip("INLINE_OUT_EN and OUT_EN_SEL: OUT and MOV leave the pins alone when the bit is 0")
+        self.out_en_sel = spin(0, 31)
+        self.out_sticky.toggled.connect(self._emit)
+        self.inline_out_en.toggled.connect(self._emit)
+        special.body.addWidget(self.out_sticky)
+        h = QHBoxLayout()
+        h.addWidget(self.inline_out_en)
+        h.addWidget(self.out_en_sel)
+        h.addStretch(1)
+        special.body.addLayout(h)
+        lay.addWidget(special)
+
+        init = Card("Start-up (used at the next reset)")
         self.start_pc = spin(0, 31)
         self.init_x, self.init_y, self.init_isr = WordSpin(), WordSpin(), WordSpin()
         for s in (self.init_x, self.init_y, self.init_isr):
@@ -584,6 +692,13 @@ class ConfigPanel(QWidget):
         self.push_thr.setValue(c.push_threshold)
         self.autopull.setChecked(c.autopull)
         self.pull_thr.setValue(c.pull_threshold)
+        self.fifo_join.setCurrentIndex(FIFO_JOINS.index(c.fifo_join))
+        self.status_sel.setCurrentIndex(c.status_sel)
+        self.status_n.setValue(c.status_n)
+        self.out_sticky.setChecked(c.out_sticky)
+        self.inline_out_en.setChecked(c.inline_out_en)
+        self.out_en_sel.setValue(c.out_en_sel)
+        self.divider.setValue(c.clock_divider)
         self.start_pc.setValue(c.start_pc)
         self.init_x.setValue(c.init_x)
         self.init_y.setValue(c.init_y)
@@ -602,6 +717,11 @@ class ConfigPanel(QWidget):
         c.shift_osr_right = self.osr_dir.currentIndex() == 0
         c.autopush, c.push_threshold = self.autopush.isChecked(), self.push_thr.value()
         c.autopull, c.pull_threshold = self.autopull.isChecked(), self.pull_thr.value()
+        c.fifo_join = FIFO_JOINS[self.fifo_join.currentIndex()]
+        c.status_sel, c.status_n = self.status_sel.currentIndex(), self.status_n.value()
+        c.out_sticky = self.out_sticky.isChecked()
+        c.inline_out_en, c.out_en_sel = self.inline_out_en.isChecked(), self.out_en_sel.value()
+        c.clock_divider = round_divider(self.divider.value())
         c.start_pc = self.start_pc.value()
         c.init_x, c.init_y, c.init_isr = (int(s.value()) for s in (self.init_x, self.init_y, self.init_isr))
         return c

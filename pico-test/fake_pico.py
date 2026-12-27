@@ -24,14 +24,17 @@ class StateMachine:
         self.clkdiv, self.execctrl, self.shiftctrl, self.pinctrl = 1 << 16, 31 << 12, 3 << 18, 5 << 26
         self.pc = self.x = self.y = self.isr = self.isrc = self.osr = self.delay = 0
         self.osrc, self.latch = 32, None
+        self.waiting = self.sticky = None  # flag of an IRQ WAIT; latest write to the pins
+        self.delay_after, self.fresh = 0, False
         self.tx, self.rx = deque(), deque()
 
     push_at = property(lambda s: (s.shiftctrl >> 20 & 31) or 32)
     pull_at = property(lambda s: (s.shiftctrl >> 25 & 31) or 32)
     autopush = property(lambda s: s.shiftctrl >> 16 & 1)
     autopull = property(lambda s: s.shiftctrl >> 17 & 1)
-    tx_size = property(lambda s: 8 if s.shiftctrl >> 30 & 1 else 4)
-    rx_size = property(lambda s: 8 if s.shiftctrl >> 31 & 1 else 4)
+    joined = property(lambda s: s.shiftctrl >> 30)
+    tx_size = property(lambda s: (4, 8, 0, 0)[s.joined])
+    rx_size = property(lambda s: (4, 0, 8, 0)[s.joined])
 
     def field(self, at, bits):
         return self.pinctrl >> at & ((1 << bits) - 1)
@@ -41,13 +44,34 @@ class StateMachine:
         name = "oe" if to_dirs else "out"
         setattr(self.hw, name, getattr(self.hw, name) & ~mask | rotl(value & M, base) & mask)
 
+    def write_pins(self, value, base, count, to_dirs, enable=True):
+        """A write by OUT, MOV or SET, which OUT_STICKY repeats and INLINE_OUT_EN can hold back."""
+        self.sticky = (value, base, count, to_dirs) if enable else None
+        self.fresh = True
+
+    def enabled_by(self, value):
+        return not self.execctrl >> 18 & 1 or value >> (self.execctrl >> 19 & 31) & 1
+
+    def finish_writes(self):
+        if self.sticky and (self.fresh or self.execctrl >> 17 & 1):
+            self.write(*self.sticky)
+        self.fresh = False
+
     def refill(self):
         if self.autopull and self.osrc >= self.pull_at and self.tx:
             self.osr, self.osrc = self.tx.popleft(), 0
 
     def tick(self):
+        if self.waiting is not None:
+            if self.hw.irq >> self.waiting & 1:
+                self.finish_writes()
+                self.refill()
+                return
+            self.waiting = None  # which takes no time with a slow clock (measured)
+            self.delay = self.delay_after
         if self.delay:
             self.delay -= 1
+            self.finish_writes()
             self.refill()
             return
         supplied, self.latch = self.latch, None
@@ -61,6 +85,7 @@ class StateMachine:
         pc = self.pc
         self.jump = None
         done = self.body(op >> 13, op & 255)
+        self.finish_writes()
         if ss and (not opt or side >> (ss - 1)):  # also while stalled, and over what OUT or SET wrote
             self.write(side, self.field(10, 5), ss - opt, self.execctrl >> 29 & 1)
         # Measured: no refill in the cycle of an OUT that goes past the threshold, only in the next
@@ -75,6 +100,8 @@ class StateMachine:
         elif not supplied:
             self.pc = self.execctrl >> 7 & 31 if pc == self.execctrl >> 12 & 31 else (pc + 1) & 31
         self.delay = delay  # measured: also that of OUT EXEC and MOV EXEC
+        if self.waiting is not None:
+            self.delay, self.delay_after = 0, delay
 
     def shift_in(self, v, n):
         v &= (1 << n) - 1
@@ -97,6 +124,11 @@ class StateMachine:
                 self.x = (self.x - 1) & M
             if a == 4:
                 self.y = (self.y - 1) & M
+        elif major == 1 and a & 3 == 2:
+            met = self.hw.irq >> self.flag(b) & 1 == low >> 7
+            if met and low >> 7:
+                self.hw.irq &= ~(1 << self.flag(b))
+            return met
         elif major == 1:
             pin = b if a & 3 == 0 else (b + self.field(15, 5)) % 32
             return pins >> pin & 1 == low >> 7
@@ -118,7 +150,7 @@ class StateMachine:
                 v, self.osr = self.osr >> (32 - n), self.osr << n & M
             self.osrc = min(32, self.osrc + n)
             if a in (0, 4):
-                self.write(v, self.field(0, 5), self.field(20, 6), a == 4)
+                self.write_pins(v, self.field(0, 5), self.field(20, 6), a == 4, self.enabled_by(v))
             elif a == 6:
                 self.isr, self.isrc = v, n
             else:
@@ -144,24 +176,36 @@ class StateMachine:
             v = self.source(low & 7, pins)
             v = [v, ~v & M, int(f"{v:032b}"[::-1], 2)][low >> 3 & 3]
             if a == 0:
-                self.write(v, self.field(0, 5), self.field(20, 6), False)
+                self.write_pins(v, self.field(0, 5), self.field(20, 6), False, self.enabled_by(v))
             elif a == 6:
                 self.isr, self.isrc = v, 0
             elif a == 7:
                 self.osr, self.osrc = v, 0
             else:
                 self.store({1: "x", 2: "y", 4: "exec", 5: "pc"}[a], v)
+        elif major == 6:
+            if low & 0x40:
+                self.hw.irq &= ~(1 << self.flag(b))
+            else:
+                self.hw.irq |= 1 << self.flag(b)
+                if low & 0x20:
+                    self.waiting = self.flag(b)
         elif major == 7:
             if a in (0, 4):
-                self.write(b, self.field(5, 5), self.field(26, 3), a == 4)
+                self.write_pins(b, self.field(5, 5), self.field(26, 3), a == 4)
             else:
                 self.store({1: "x", 2: "y"}[a], b)
         else:
             raise NotImplementedError(f"instruction {major} {low:#x}")
         return True
 
+    def flag(self, index):
+        return index & 4 | (index + (self.n if index & 16 else 0)) & 3
+
     def source(self, a, pins):
-        return [rotl(pins, 32 - self.field(15, 5)), self.x, self.y, 0, None, None, self.isr, self.osr][a]
+        words = len(self.rx if self.execctrl >> 4 & 1 else self.tx)
+        status = M if words < self.execctrl & 15 else 0
+        return [rotl(pins, 32 - self.field(15, 5)), self.x, self.y, 0, None, status, self.isr, self.osr][a]
 
     def store(self, name, v):
         if name == "pc":
@@ -184,7 +228,7 @@ class Hardware:
 
     def reset(self):
         self.mem = [0] * 32
-        self.out = self.oe = self.bypass = self.enabled = 0
+        self.out = self.oe = self.bypass = self.enabled = self.irq = 0
         self.sms = [StateMachine(self, n) for n in range(4)]
         self.past = None
 
@@ -210,6 +254,7 @@ class Hardware:
         sm = self.sms[0]
         while self.enabled == 1 and self.now >= self.next_tick:
             sm.tick()
+            sm.finish_writes()  # the cycles that the clock divider skips do so too (measured)
             self.next_tick += self.period
 
     def __getitem__(self, addr):
@@ -228,6 +273,8 @@ class Hardware:
         if 0x20 <= o < 0x30:
             rx = self.sms[(o - 0x20) // 4].rx
             return rx.popleft() if rx else 0
+        if o == 0x30:
+            return self.irq
         if o in (0x3C, 0x40):
             return (self.out if o == 0x3C else self.oe) & 0x3FFFFFFF
         if o == 0xD4:
@@ -245,6 +292,10 @@ class Hardware:
             sm = self.sms[(o - 0x10) // 4]
             if len(sm.tx) < sm.tx_size:
                 sm.tx.append(v)
+        elif o == 0x30:
+            self.irq &= ~v
+        elif o == 0x34:
+            self.irq |= v & 255
         elif o == 0x38:
             self.bypass = v
         elif 0x48 <= o < 0xC8:
@@ -255,6 +306,9 @@ class Hardware:
                 sm.run(v & 0xFFFF, True)
                 sm.delay = 0
             else:
+                if reg == 8 and v >> 30 != sm.joined:
+                    sm.tx.clear()
+                    sm.rx.clear()
                 setattr(sm, {0: "clkdiv", 4: "execctrl", 8: "shiftctrl", 20: "pinctrl"}[reg], v)
         elif o == 0:
             self.enabled = v & 15

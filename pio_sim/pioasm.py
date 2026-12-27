@@ -671,6 +671,23 @@ def disassemble(opcode: int, side_set: Optional[SideSet] = None) -> str:
     return text + (f" [{delay}]" if delay else "")
 
 
+def assemble_instruction(text: str, program: Program) -> int:
+    """The opcode of a single instruction that uses the side-set, labels and defines of ``program``.
+    A number is taken as the opcode itself. Raises AsmError."""
+    asm = _Assembler("")
+    asm.program = program
+    asm.symbols = {**program.labels, **program.defines}
+    asm.stmts = [_Stmt(0, "", n) for n in range(len(program))]  # what a jump can go to
+    text = re.split(r";|//", text)[0].strip()
+    if re.match(r"\d", text):
+        text = ".word " + text
+    if not text:
+        raise AsmError("Enter an instruction")
+    if text.startswith(".") and not text.lower().startswith(".word"):
+        raise AsmError("Enter an instruction, not a directive")
+    return asm.encode(_Stmt(0, text, 0, is_word=text.startswith("."))).opcode
+
+
 def assemble(source: str) -> AsmResult:
     """Assemble PIO source text. Never raises; inspect ``result.errors``."""
     asm = _Assembler(source)

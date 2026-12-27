@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Tuple
 
-from .engine import MASK32, Pattern, SMConfig, Wave
+from .engine import FIFO_JOINS, MASK32, Pattern, SMConfig, Wave, round_divider
 
 
 @dataclass
@@ -88,6 +88,9 @@ _RANGES = {
     "jmp_pin": (0, 31),
     "push_threshold": (1, 32),
     "pull_threshold": (1, 32),
+    "status_sel": (0, 1),
+    "status_n": (0, 15),
+    "out_en_sel": (0, 31),
     "start_pc": (0, 31),
 }
 _CONFIG_KEYS = {f.name for f in fields(SMConfig)}
@@ -111,6 +114,15 @@ def _set_key(setup: SimSetup, key: str, val: str) -> Optional[str]:
         elif key in _CONFIG_KEYS:
             if isinstance(getattr(setup.config, key), bool):
                 v = _to_bool(val)
+            elif key == "fifo_join":
+                v = val.strip().lower()
+                if v not in FIFO_JOINS:
+                    raise ValueError(f"must be one of {', '.join(FIFO_JOINS)}")
+            elif key == "clock_divider":
+                v = float(val)
+                if not 1 <= v <= 65536:
+                    raise ValueError("must be 1..65536")
+                v = round_divider(v)
             elif key in _RANGES:
                 v = _to_int(val)
                 lo, hi = _RANGES[key]
@@ -159,14 +171,25 @@ def apply_changes(setup: SimSetup, old: Dict[str, str], new: Dict[str, str]) -> 
     return parse(new)[1]
 
 
+def _format_setting(key: str, value) -> str:
+    if isinstance(value, bool):
+        return str(value).lower()
+    if key == "sync_bypass":
+        return f"0x{value:X}"
+    return format_divider(value) if key == "clock_divider" else str(value)
+
+
+def format_divider(value: float) -> str:
+    return f"{value:.8f}".rstrip("0").rstrip(".")  # exact: 1/256 has 8 decimals
+
+
 def format_header(setup: SimSetup) -> str:
     """Render a setup as ``; @sim`` comment lines (only non-default values)."""
     default = SMConfig()
     items = []
     for k, v in setup.config.to_dict().items():
         if v != getattr(default, k):
-            text = str(v).lower() if isinstance(v, bool) else f"0x{v:X}" if k == "sync_bypass" else v
-            items.append(f"{k}={text}")
+            items.append(f"{k}={_format_setting(k, v)}")
     lines = []
     if items:
         lines.append("; @sim " + " ".join(items))

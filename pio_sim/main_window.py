@@ -38,12 +38,12 @@ from PySide6.QtWidgets import (
 from . import simfile, theme as T
 from .dialogs import ClockDialog, PatternDialog
 from .editor import CodeEditor
-from .engine import Pattern, Session, SMConfig, Wave, rotate_right
+from .engine import STARTUP_SETTINGS, Pattern, Session, SMConfig, Wave, rotate_right
 from .examples import DEFAULT_EXAMPLE, EXAMPLES
-from .pioasm import Program, assemble
+from .pioasm import AsmError, Program, assemble, assemble_instruction
 from .tables import ListingTable, TraceView
 from .waveform import WaveformView
-from .widgets import Card, ConfigPanel, FifoView, PinGrid, RegistersCard, dim_label, mono_label
+from .widgets import Card, ConfigPanel, FifoView, IrqFlags, PinGrid, RegistersCard, dim_label, mono_label
 
 SPEEDS = [
     ("1 cycle/s", 1),
@@ -69,9 +69,9 @@ autopull/autopush) shows as one stall cycle per row.</p>
 <p><b>Input delay.</b> Programs see the pins as late as on the hardware: outside signals after 3 cycles
 and their own outputs after 4, or 1 cycle sooner for WAIT GPIO and JMP PIN. Bypassing the input
 synchronizer of a pin takes 2 cycles off.</p>
-<p><b>Limits.</b> The RP2040 is simulated, with one state machine that runs at the full system clock.
-There is no setting yet for the clock divider, joined FIFOs or MOV STATUS, and no way to set or clear
-an IRQ flag by hand.</p>"""
+<p><b>Clock.</b> A step is one cycle of the system clock. With a clock divider, the state machine only
+runs in some of them; the trace leaves out the others.</p>
+<p><b>Limits.</b> The RP2040 is simulated, with one state machine.</p>"""
 
 
 class Chip(QLabel):
@@ -188,6 +188,36 @@ class MainWindow(QMainWindow):
         self.halt_lbl.hide()
         self.machine.body.addWidget(self.halt_lbl)
 
+        self.b_enable = QPushButton("Stop SM")
+        self.b_enable.clicked.connect(self._toggle_enabled)
+        self.b_restart = QPushButton("Restart SM")
+        self.b_restart.setToolTip(
+            "Like pio_sm_restart(): clears the ISR, both shift counters, the delay and any wait for an IRQ flag.\n"
+            "PC, X and Y stay as they are. To start over, use Reset instead."
+        )
+        self.b_restart.clicked.connect(self._restart_machine)
+        self.exec_entry = QLineEdit()
+        self.exec_entry.setFont(T.mono(9.5))
+        self.exec_entry.setPlaceholderText("instruction, e.g. set x, 5")
+        self.exec_entry.returnPressed.connect(self._execute)
+        self.b_exec = QPushButton("Execute")
+        self.b_exec.setToolTip(
+            "Like pio_sm_exec(): runs it in the next cycle, also when the state machine is stopped.\n"
+            "Labels and defines of the program can be used. Its [delay] is ignored."
+        )
+        self.b_exec.clicked.connect(self._execute)
+        ctl = QHBoxLayout()
+        ctl.addWidget(self.b_enable)
+        ctl.addWidget(self.b_restart)
+        ctl.addWidget(self.exec_entry, 1)
+        ctl.addWidget(self.b_exec)
+        self.machine.body.addLayout(ctl)
+
+        self.irq = Card("IRQ flags")
+        self.irq_flags = IrqFlags()
+        self.irq_flags.flagClicked.connect(self._irq_clicked)
+        self.irq.body.addWidget(self.irq_flags)
+
         self.regs = RegistersCard()
         self.regs.bitFlipped.connect(self._flip_bit)
 
@@ -284,7 +314,7 @@ class MainWindow(QMainWindow):
         self.config = ConfigPanel()
         self.config.changed.connect(self._config_changed)
 
-        mid_scroll = scroller([self.machine, self.regs])
+        mid_scroll = scroller([self.machine, self.irq, self.regs])
         self.right_tabs = QTabWidget()
         self.right_tabs.addTab(scroller([self.fifos, self.gpio]), "FIFOs && GPIO")
         self.right_tabs.addTab(scroller([self.config]), "State machine config")
@@ -481,7 +511,7 @@ class MainWindow(QMainWindow):
 
     def _apply_sim_edits(self, directives: Dict[str, str]) -> bool:
         """Apply ``@sim`` settings just edited in the source. Returns True if they change the
-        state machine or its inputs, in which case the caller resets the simulation."""
+        inputs, in which case the caller resets the simulation."""
         old, self._sim_directives = self._sim_directives, dict(directives)
         before, after = self._current_setup(), self._current_setup()
         self._sim_problems = simfile.apply_changes(after, old, directives)
@@ -489,6 +519,10 @@ class MainWindow(QMainWindow):
             self._lock_queue_edit(after.tx)
             after.tx = before.tx
         if after == before:
+            return False
+        if replace(after, config=before.config) == before:  # only the state machine's settings
+            self._configure(after.config)
+            self.config.load(after.config)
             return False
         self._use_setup(after)
         return True
@@ -531,6 +565,8 @@ class MainWindow(QMainWindow):
     def _set_controls_enabled(self, ok: bool):
         for a in (self.a_run, self.a_step, self.a_stepi, self.a_back, self.a_runfor):
             a.setEnabled(ok)
+        for w in (self.b_enable, self.b_restart, self.b_exec, self.exec_entry):
+            w.setEnabled(ok)
 
     # ---------------------------------------------------------------- running --
     def _toggle_run(self):
@@ -626,17 +662,20 @@ class MainWindow(QMainWindow):
         instruction and run out its delay."""
         self._stop()
         s = self.session
-        while s.sm.delay_left and s.step():
-            pass
-        if s.step():
-            while s.sm.delay_left and s.step():
-                pass
-        self.status_msg.setText(s.halted or "")
+        finished = s.step_instruction()
+        self.status_msg.setText(s.halted or ("" if finished else "Paused before the end of this long instruction"))
         self._refresh()
 
     def _step_back(self):
         self._stop()
-        if not self.session.step_back():
+        config = self.session.sm.config
+        if self.session.step_back():
+            undone = self.session.sm.config != config
+            if undone:
+                self.config.load(self.session.sm.config)
+                self._update_problems()
+            self.status_msg.setText("Went back past a change of the settings, which undid it" if undone else "")
+        else:
             at_start = self.session.clock == 0
             self.status_msg.setText("Already at the start" if at_start else "Cannot step back any further")
         self._refresh()
@@ -671,11 +710,48 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------- state-machine config --
     def _config_changed(self):
         self._stop()
-        self.session.sm.config = self.config.to_config(self.session.sm.config)
-        self.session.reset()
-        self._reset_views()
+        self._configure(self.config.to_config(self.session.sm.config))
         if self._last_res and self._last_res.ok:
             self._update_problems()
+        self._refresh()
+
+    def _configure(self, config: SMConfig):
+        """Change the settings, from the current cycle on if the program has run."""
+        s = self.session
+        at_start, old = s.clock == 0, s.sm.config
+        s.sm.configure(config)
+        if at_start:
+            self._reset_views()
+            return
+        self.wave.canvas.auto_mask |= self._mapped_mask()
+        if any(getattr(config, k) != getattr(old, k) for k in STARTUP_SETTINGS):
+            self.status_msg.setText("This takes effect at the next reset")
+        elif config != old:
+            self.status_msg.setText(f"Settings changed from clock {s.clock} on")
+
+    # ---------------------------------------------------------- state machine control --
+    def _toggle_enabled(self):
+        self.session.sm.set_running(not self.session.sm.enabled)
+        self._refresh()
+
+    def _restart_machine(self):
+        self.session.sm.restart()
+        self.status_msg.setText("Restarted: the state machine is idle for the next cycle")
+        self._refresh()
+
+    def _execute(self):
+        try:
+            opcode = assemble_instruction(self.exec_entry.text(), self.session.sm.program)
+        except AsmError as e:
+            self.status_msg.setText(e.message)
+            return
+        self.session.sm.execute(opcode)
+        self.exec_entry.selectAll()
+        self.status_msg.setText("" if self._running else "This instruction runs in the next cycle")
+        self._refresh()
+
+    def _irq_clicked(self, flag: int, on: bool):
+        self.session.set_irq_flag(flag, on)
         self._refresh()
 
     # --------------------------------------------------------------------- FIFOs --
@@ -842,10 +918,13 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Export trace", "trace.csv", "CSV (*.csv)")
         if path:
             s = self.session
-            lines = ["clock,cycles,pc,instruction,x,y,gpio,stalled\n"]
+            lines = ["clock,cycles,pc,instruction,x,y,gpio,stalled,irq,idle\n"]
             for e in s.sm.trace:
                 text = s.sm.entry_text(e).replace('"', "'")
-                lines.append(f'{e.clock},{e.cycles},{e.pc},"{text}",{e.x},{e.y},0x{e.pins:08X},{int(e.stalled)}\n')
+                lines.append(
+                    f'{e.clock},{e.cycles},{e.pc},"{text}",{e.x},{e.y},0x{e.pins:08X},{int(e.stalled)},'
+                    f"0x{e.irq:02X},{e.idle}\n"
+                )
             if self._write_export(path, "".join(lines)):
                 self.status_msg.setText(f"Wrote {path}")
 
@@ -874,6 +953,31 @@ class MainWindow(QMainWindow):
             e.ignore()
 
     # ------------------------------------------------------------------ refresh --
+    def _hint(self, ins) -> Optional[str]:
+        """What the next instruction would find on the pins, the IRQ flags or the FIFO levels."""
+        s, st = self.session, self.session.sm.state
+        major, low = ins.opcode >> 13, ins.opcode & 0xFF
+        dim, hi, flags = T.DIM, T.ACCENT, s.irq_flags
+        flag = low & 7
+        if low & 0x10:  # REL adds the number of the state machine to the lower two bits
+            flag = flag & 4 | (flag + s.sm.number) & 3
+        if st.irq_wait_opcode is not None and s.sm.control.direct_opcode is None:
+            what = "is set, waits until it is cleared" if flags >> flag & 1 else "has been cleared, proceeds"
+            col = T.AMBER if flags >> flag & 1 else T.GREEN
+            return f"<span style='color:{dim}'>IRQ WAIT: flag {flag}</span> <b style='color:{col}'>{what}</b>"
+        if major == 1 and low >> 5 & 3 == 2:
+            level, pol = flags >> flag & 1, low >> 7
+            col, what = (T.GREEN, "satisfied, proceeds") if level == pol else (T.AMBER, "not met, stalls")
+            return (f"<span style='color:{dim}'>WAIT: IRQ flag {flag} = {level}, needs {pol} →</span> "
+                    f"<b style='color:{col}'>{what}</b>")
+        if major == 5 and low & 7 == 5:
+            c = s.sm.config
+            words = len(st.receive_fifo if c.status_sel else st.transmit_fifo)
+            value = "0xFFFFFFFF" if words < c.status_n else "0"
+            return (f"<span style='color:{dim}'>STATUS: {'RX' if c.status_sel else 'TX'} FIFO has {words} "
+                    f"word{'s' if words != 1 else ''}, compared with {c.status_n} →</span> <b style='color:{hi}'>{value}</b>")
+        return self._pin_hint(ins)
+
     def _pin_hint(self, ins) -> Optional[str]:
         """What the next instruction would read from the pins, and whether that is out of date."""
         s = self.session
@@ -937,6 +1041,16 @@ class MainWindow(QMainWindow):
             drivers[p] = f"clock, period {d.period}" if isinstance(d, Wave) else f"pattern {d.bits}"
         self.pins.set_state(values, dirs, roles, drivers, self.wave.shown_pins())
 
+    def _later(self) -> Optional[str]:
+        """When the next instruction executes, or None if that is in the next cycle."""
+        m = self.session.sm
+        if not m.enabled:
+            return "once the state machine is started"
+        if m.delay_left and m.config.clock_divider != 1:
+            return "after the delay"
+        cycles = m.delay_left or m.clocked_in
+        return f"in {cycles} cycle{'s' if cycles != 1 else ''}" if cycles else None
+
     def _refresh(self):
         s = self.session
         st = s.sm.state
@@ -946,6 +1060,8 @@ class MainWindow(QMainWindow):
 
         if s.halted:
             self.status_chip.set("HALTED", "halt")
+        elif not s.sm.enabled:
+            self.status_chip.set("STOPPED", "pause")
         elif s.sm.delay_left:
             k = s.sm.delay_total - s.sm.delay_left
             self.status_chip.set(f"DELAY {k}/{s.sm.delay_total}", "delay")
@@ -953,14 +1069,20 @@ class MainWindow(QMainWindow):
             self.status_chip.set("STALLED" if stalled else "RUNNING", "stall" if stalled else "run")
         else:
             self.status_chip.set("STALLED" if stalled else "PAUSED", "stall" if stalled else "pause")
-        self.clock_lbl.setText(f"clock {st.clock}")
+        self.clock_lbl.setText(f"clock {s.clock}")
         if s.halted:
             self.halt_lbl.setText(s.halted)
             self.halt_lbl.show()
         else:
             self.halt_lbl.hide()
         act = s.sm.active_instruction()
-        if s.sm.delay_left and act:
+        manual = s.sm.control.direct_opcode is not None
+        if manual:
+            self.next_lbl.setText(
+                f"<span style='color:{T.DIM}'>by hand →</span> <b>{escape(ins.text)}</b>  "
+                f"<span style='color:{T.FAINT}'>0x{ins.opcode:04X}</span>"
+            )
+        elif s.sm.delay_left and act:
             done = s.sm.delay_total - s.sm.delay_left
             nxt = (f"<b>{escape(ins.text)}</b>" if ins else "outside program")
             self.next_lbl.setText(
@@ -977,14 +1099,21 @@ class MainWindow(QMainWindow):
             )
         else:
             self.next_lbl.setText(f"PC {st.program_counter} (outside program)")
-        hint = self._pin_hint(ins) if ins else None
-        if hint and s.sm.delay_left:
-            hint = (f"<span style='color:{T.FAINT}'>executes in {s.sm.delay_left} cycle"
-                    f"{'s' if s.sm.delay_left != 1 else ''}; if it ran now:</span><br>" + hint)
+        hint = self._hint(ins) if ins else None
+        later = self._later() if not manual else None
+        if hint and later:
+            hint = f"<span style='color:{T.FAINT}'>executes {later}; if it ran now:</span><br>" + hint
+        elif later and s.sm.clocked_in and not s.sm.delay_left:
+            hint = f"<span style='color:{T.FAINT}'>continues {later}</span>"
         self.hint_lbl.setVisible(bool(hint))
         self.hint_lbl.setText(hint or "")
-        self.pc_status.setText(f"clock {st.clock}   PC {st.program_counter}   steps {len(s.sm.trace)}   ")
+        self.pc_status.setText(f"clock {s.clock}   PC {st.program_counter}   steps {len(s.sm.trace)}   ")
 
+        self.b_enable.setText("Stop SM" if s.sm.enabled else "Start SM")
+        self.b_enable.setToolTip(
+            "Like pio_sm_set_enabled(). The clock, the inputs and instructions entered by hand continue without it."
+        )
+        self.irq_flags.set_flags(s.irq_flags)
         self.regs.update_from(st, prev)
         self.tx_view.set_items(st.transmit_fifo, s.sm.tx_depth)
         self.rx_view.set_items(st.receive_fifo, s.sm.rx_depth)

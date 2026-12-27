@@ -25,7 +25,7 @@ one of them again, use its mode and seed: `--mode slow --seed 123 --count 1 --ve
 
 | `--mode` | What it compares |
 |---|---|
-| `slow` | PC, pins, directions and FIFO levels after every cycle, at 40 us per cycle |
+| `slow` | PC, pins, directions, IRQ flags and FIFO levels after every cycle, at 40 us per cycle |
 | `wide` | the same with outputs mapped to any pins, wrapping past GPIO31; the programs do not read pins |
 | `fast` | what the pins do at full speed, including the input delay (`--mhz` sets the clock) |
 | `inside` | like `wide`, but no pin is driven, so it can be used when something is connected |
@@ -37,7 +37,12 @@ contents are compared as well.
 `pioemu` emulates everything that is compared here, and the simulator only shows it. In the slow tests the input delay is
 left out, because a cycle takes far longer than that.
 
-Not tested: IRQ, `mov` from `status`, joined FIFOs, and several state machines that work together.
+Two of every three programs in `slow`, `wide` and `inside` also use IRQ, `mov` from `status`, joined FIFOs, `OUT_STICKY`
+or `INLINE_OUT_EN`, with flags that are set and cleared from outside. In these modes, the simulator runs with a clock
+divider of 3, because `irq wait` and `OUT_STICKY` also act in the cycles that the divider skips.
+
+Not tested: fractional clock dividers, changing the settings, stopping, restarting or instructions entered by hand while a
+program runs, and several state machines that work together.
 
 ## What it found
 Measured in December 2026, the first on two boards and the others on one. `pioemu` now does the same:

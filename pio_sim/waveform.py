@@ -331,8 +331,27 @@ class WaveCanvas(QWidget):
         while i < i1:
             e = tr[i]
             j = i
+            if e.idle and e.idle != "divider":
+                while j + 1 < i1 and tr[j + 1].idle == e.idle:
+                    j += 1
+                x0, x1 = self.x_of(e.clock), self.x_of(tr[j].clock + 1)
+                r = QRectF(x0 + 0.5, top + 6, max(1.0, x1 - x0 - 1), self.row_h - 12)
+                p.setPen(QPen(T.qc(T.FAINT), 1, Qt.DashLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(r, 3, 3)
+                if p.fontMetrics().horizontalAdvance(e.idle) + 8 <= r.width():
+                    p.setPen(T.qc(T.DIM))
+                    p.drawText(r, Qt.AlignCenter, e.idle)
+                i = j + 1
+                continue
+
+            def goes_on():
+                """Whether the next entry is part of what this one shows, or a cycle that the clock divider skips."""
+                n = tr[j + 1] if j + 1 < i1 else None
+                return n and n.pc == e.pc and n.manual == e.manual and n.idle in ("", "divider")
+
             if e.delay:  # idle cycles of an instruction's [delay]
-                while j + 1 < i1 and tr[j + 1].delay and tr[j + 1].pc == e.pc:
+                while goes_on() and tr[j + 1].delay:
                     j += 1
                 x0, x1 = self.x_of(e.clock), self.x_of(tr[j].clock + 1)
                 r = QRectF(x0 + 0.5, top + 6, max(1.0, x1 - x0 - 1), self.row_h - 12)
@@ -349,7 +368,9 @@ class WaveCanvas(QWidget):
                 i = j + 1
                 continue
             end = e.clock + 1
-            while e.stalled and j + 1 < i1 and tr[j + 1].pc == e.pc and tr[j + 1].stalled and not tr[j + 1].delay:
+            while goes_on() and not tr[j + 1].delay and (
+                tr[j + 1].stalled if e.stalled else tr[j + 1].idle and not tr[j + 1].stalled
+            ):
                 j += 1
                 end = tr[j].clock + 1
             x0, x1 = self.x_of(e.clock), self.x_of(end)
@@ -361,10 +382,10 @@ class WaveCanvas(QWidget):
             p.drawRoundedRect(r, 3, 3)
             if r.width() > 14:
                 p.setPen(T.qc(T.TEXT))
-                name = f"{e.pc}" if e.exec_opcode is None else f"{e.pc} exec"
+                name = "manual" if e.manual else f"{e.pc}" if e.exec_opcode is None else f"{e.pc} exec"
                 fm = p.fontMetrics()
-                labels = ([f"{name} stall"] if stalled else []) + [name, f"{e.pc}"]
-                label = next((t for t in labels if fm.horizontalAdvance(t) + 6 <= r.width()), f"{e.pc}")
+                labels = ([f"{name} stall"] if stalled else []) + [name, "m" if e.manual else f"{e.pc}"]
+                label = next((t for t in labels if fm.horizontalAdvance(t) + 6 <= r.width()), labels[-1])
                 p.drawText(r, Qt.AlignCenter, label)
             i = j + 1
 

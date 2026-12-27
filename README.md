@@ -17,19 +17,25 @@ FIFOs, GPIO pins and a logic-analyser style waveform.
 - **Registers** X, Y, ISR, OSR as bit strips (click a bit to flip it while paused), shift counters, changed values highlighted.
 - **FIFOs**: push TX words by hand or via an auto-fed queue; RX drains into a log.
 - **GPIO**: click an input pin to toggle it (takes effect from the current clock immediately: the grid, a dashed "pending" stub on the waveform, and a hint under the PC showing what the next `IN PINS` / `WAIT` / `JMP PIN` sees, which is a few cycles behind; stepping back undoes it); right-click to drive it with a clock or a bit pattern (e.g. a UART frame).
+- **IRQ flags**: see all eight, and click one to set or clear it as the host would.
+- **State machine control**: *Stop SM* / *Start SM*, *Restart SM* and *Execute* do what `pio_sm_set_enabled()`, `pio_sm_restart()` and `pio_sm_exec()` do. An instruction to execute can use the program's labels and defines, and runs even when the state machine is stopped. *Restart SM* keeps PC, X and Y; use *Reset* to start over.
+- **Settings**: pin mapping, shift registers, clock divider, joined FIFOs, `mov` from `status`, `OUT_STICKY`, `INLINE_OUT_EN` and input synchronizers. Changing one applies from the current cycle on, without a reset; only the start-up settings wait for the next reset.
 - **Waveform** (pan/zoom/follow, Shift+wheel to scroll the pins, PC row showing stalls), **execution trace**, **assembled listing**; export **VCD** (GTKWave/PulseView) and CSV.
 - **Examples**: blink, side-set square wave, WS2812, UART TX/RX, SPI loopback, PWM.
 
 ## Simulator setup lives in the file
 Pin mapping, shift/autopush options, TX words and input drivers are stored in `; @sim` comment lines at the top of a `.pio`
-file, e.g. `; @sim out_count=1 autopull=true pull_threshold=8 tx=[0x55] drive0=clock:16`. Edit those lines and the simulator picks
+file, e.g. `; @sim out_count=1 autopull=true pull_threshold=8 tx=[0x55] drive0=clock:16`, or
+`; @sim clock_divider=15.625 fifo_join=tx status_n=4`. Edit those lines and the simulator picks
 them up; change the setup in the window and *Save* writes it back to them.
 
 ## Conventions and limits
 - Every clock cycle is its own step: an instruction takes one cycle and each `[delay]` cycle after it is shown separately (status chip `DELAY k/n`, dashed `delay [n]` box in the PC row).
 - A pin written by an instruction changes at the start of that instruction's cycle and holds through its delay.
-- One state machine is simulated, at the full system clock. There is no setting yet for the clock divider, joined FIFOs or MOV STATUS.
-- IRQ instructions run, but there is no way yet to set or clear a flag by hand.
+- One state machine is simulated.
+- *Step cycle* is one cycle of the system clock. With a clock divider, *Step instr* runs up to the next instruction, and the trace counts the skipped cycles as part of the row before them. The divider is rounded to 1/256, as in the hardware.
+- Pins that are mapped by a change while the program runs keep their direction, as on the hardware. "Mapped pins start as outputs" is for the reset.
+- Stepping back past a change of the settings, an IRQ flag, or a stop, restart or executed instruction undoes that too.
 - `mov pindirs` is an error: it only exists on the RP2350. Reserved instructions (as `.word` or through `exec`) do what they do on an RP2040.
 - IN, MOV from PINS and WAIT PIN count from the IN base; WAIT GPIO and JMP PIN use absolute GPIO numbers.
 - Programs see the pins as late as on the hardware: outside signals 3 cycles late, and their own outputs 4 cycles after writing them. `wait gpio` and `jmp pin` see both one cycle sooner. *Bypass sync on* (`; @sim sync_bypass=0x1`, a mask of pins) takes 2 cycles off for pins whose input synchronizer the host code bypasses. The waveform shows the actual pins. The `input_delay` setting of earlier versions is ignored.

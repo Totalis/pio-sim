@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, List
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QBrush
@@ -11,19 +11,23 @@ from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableView, QTable
 from . import theme as T
 from .engine import Session
 
-COLUMNS = ["#", "Clock", "Cycles", "PC", "Instruction", "X", "Y", "GPIO", "Note"]
+COLUMNS = ["#", "Clock", "Cycles", "PC", "Instruction", "X", "Y", "GPIO", "IRQ", "Note"]
 
 
 class TraceModel(QAbstractTableModel):
+    """A row for each entry of the trace, except those that the clock divider skips: these count as
+    cycles of the row before."""
+
     def __init__(self, get_session: Callable[[], Session]):
         super().__init__()
         self.get_session = get_session
-        self._rows = 0
+        self._shown: List[int] = []  # the trace entry of each row
+        self._seen = 0  # entries of the trace that have been looked at
         self._trim = 0
         self.mono = T.mono(9.5)
 
     def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else self._rows
+        return 0 if parent.isValid() else len(self._shown)
 
     def columnCount(self, parent=QModelIndex()):
         return len(COLUMNS)
@@ -36,24 +40,32 @@ class TraceModel(QAbstractTableModel):
     def sync(self):
         """Bring the model in line with the session's trace; returns True if rows were added."""
         s = self.get_session()
-        n = len(s.sm.trace)
-        if s.trimmed != self._trim or n < self._rows:
+        trace = s.sm.trace
+        n = len(trace)
+        if s.trimmed != self._trim or n < self._seen:
             self.beginResetModel()
-            self._rows, self._trim = n, s.trimmed
+            if s.trimmed != self._trim:
+                self._shown = [i for i in range(n) if trace[i].idle != "divider"]
+            else:
+                while self._shown and self._shown[-1] >= n:
+                    self._shown.pop()
+            self._seen, self._trim = n, s.trimmed
             self.endResetModel()
             return True
-        if n > self._rows:
-            self.beginInsertRows(QModelIndex(), self._rows, n - 1)
-            self._rows = n
+        new = [i for i in range(self._seen, n) if trace[i].idle != "divider"]
+        self._seen = n
+        if new:
+            self.beginInsertRows(QModelIndex(), len(self._shown), len(self._shown) + len(new) - 1)
+            self._shown += new
             self.endInsertRows()
-            return True
-        return False
+        return bool(new)
 
     def data(self, index, role=Qt.DisplayRole):
         s = self.get_session()
-        r = index.row()
-        if r >= len(s.sm.trace):
+        row = index.row()
+        if row >= len(self._shown) or self._shown[row] >= len(s.sm.trace):
             return None
+        r = self._shown[row]
         e = s.sm.trace[r]
         c = index.column()
         if role == Qt.DisplayRole:
@@ -62,7 +74,8 @@ class TraceModel(QAbstractTableModel):
             if c == 1:
                 return e.clock
             if c == 2:
-                return e.cycles
+                last = row + 1 == len(self._shown) or self._shown[row + 1] >= len(s.sm.trace)
+                return (s.clock if last else s.sm.trace[self._shown[row + 1]].clock) - e.clock
             if c == 3:
                 return e.pc
             if c == 4:
@@ -74,12 +87,18 @@ class TraceModel(QAbstractTableModel):
             if c == 7:
                 return f"{e.pins:08X}"
             if c == 8:
+                return " ".join(str(n) for n in range(8) if e.irq >> n & 1)
+            if c == 9:
+                if e.idle:
+                    return e.idle
                 if e.delay:
                     return f"delay {e.delay}/{e.delay_total}"
                 return "stalled" if e.stalled else (f"+{e.delay_total} delay" if e.delay_total else "")
         elif role == Qt.FontRole:
             return self.mono
         elif role == Qt.ForegroundRole:
+            if e.idle:
+                return QBrush(T.qc(T.FAINT))
             if e.stalled:
                 return QBrush(T.qc(T.AMBER))
             if e.delay:
@@ -90,6 +109,8 @@ class TraceModel(QAbstractTableModel):
                 return QBrush(T.qc(T.TEXT))
         elif role == Qt.TextAlignmentRole and c in (0, 1, 2, 3, 5, 6, 7):
             return int(Qt.AlignRight | Qt.AlignVCenter)
+        elif role == Qt.TextAlignmentRole and c == 8:
+            return int(Qt.AlignCenter)
         return None
 
 
@@ -107,7 +128,7 @@ class TraceView(QTableView):
         hh = self.horizontalHeader()
         hh.setHighlightSections(False)
         hh.setSectionResizeMode(QHeaderView.Interactive)
-        for i, w in enumerate([60, 70, 60, 44, 240, 90, 90, 90, 80]):
+        for i, w in enumerate([60, 70, 60, 44, 240, 90, 90, 90, 70, 80]):
             self.setColumnWidth(i, w)
         hh.setStretchLastSection(True)
         self.follow = True
