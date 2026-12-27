@@ -56,7 +56,8 @@ state machine, from 1 to 3, and has its settings and TX words:
 - Errors in a program that no state machine runs are shown as warnings.
 
 ## Conventions and limits
-- One of the two PIO blocks of the RP2040 is simulated, without DMA.
+- One of the two PIO blocks of the RP2040 is simulated, without DMA. For reference: on a Pico, DMA brings a word from one state
+  machine to another in 6 cycles if nothing else uses the bus (*Help > DMA timing*, [measurements](pico-test/README.md#dma-latency)).
 - Every clock cycle is its own step: an instruction takes one cycle and each `[delay]` cycle after it is shown separately (status chip `DELAY k/n`, dashed `delay [n]` box in the PC row).
 - A pin written by an instruction changes at the start of that instruction's cycle and holds through its delay.
 - *Step cycle* is one cycle of the system clock. With a clock divider, *Step instr* runs up to the next instruction, and the trace counts the skipped cycles as part of the row before them. The divider is rounded to 1/256, as in the hardware.

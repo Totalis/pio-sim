@@ -53,7 +53,29 @@ Measured in December 2026, the first on two boards and the others on one. `pioem
 2. **Delay on `out exec` and `mov exec`:** it takes place, before the supplied instruction. The datasheet says it is ignored.
 3. **Input delay:** `wait gpio` and `jmp pin` see the pins one cycle sooner than `in`, `mov` and `wait pin`.
 
+## DMA latency
+The simulator has no DMA, but `python pico-test/dma_latency.py` measures how long it takes on a Pico to bring a word from one
+state machine to another. This is the number of system clock cycles from a `push` to the first `pull` in the other state machine
+that finds the word, with a channel that waits for the RX FIFO. Measured in December 2026 on one board, the same at 48 and 125 MHz,
+with 3,200 runs for each number of cycles:
+
+| What else uses the bus | Cycles |
+|---|---|
+| nothing | 6 |
+| the processor reads the PIO all the time | 6 to 7 |
+| 1 other channel copies non-stop, reading the PIO | 8 to 9 |
+| 1 other channel copies non-stop, in memory | 14 to 16 |
+| 3 other channels copy non-stop, in memory | 14 to 20 |
+| the same, with high priority for the channel measured | 11 to 14 |
+| 3 other channels copy non-stop, one of them reading the PIO | 12 to 17 |
+| the same, with high priority for the channel measured | 9 to 11 |
+
+Of words that are pushed one per cycle, the first four arrive 6, 7, 9 and 11 cycles after the first push: DMA keeps up with a word
+every 2 cycles. As a check of the counting, the script also measures how soon a state machine sees a pin that another
+one writes: 4 cycles, as in the simulator. Other traffic, such as the second processor core, can give other numbers.
+
 ## Files
+- `dma_latency.py`: measures DMA, see above; it uses the other files too
 - `compare.py`: makes the programs, runs them and compares the results
 - `pico_side.py`: the part that runs on the Pico
 - `fake_pico.py`: a stand-in for the Pico, for `--dry-run`. This checks the test itself, not the simulator: the stand-in was

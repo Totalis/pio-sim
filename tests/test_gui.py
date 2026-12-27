@@ -1030,3 +1030,10 @@ def test_controls_for_all_state_machines(win):
     assert [m.trace[-1].idle for m in win.session.machines] == ["restarting"] * 2
     edit(win, TWO + "bogus\n")
     assert not win.a_start_all.isEnabled()
+
+
+def test_dma_timing_is_in_the_help_menu(win, monkeypatch):
+    shown = []
+    monkeypatch.setattr(QMessageBox, "about", lambda parent, title, text: shown.append(text))
+    win.a_dma.trigger()
+    assert "<b>6</b>" in shown[0]

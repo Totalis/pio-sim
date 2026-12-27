@@ -74,7 +74,22 @@ synchronizer of a pin takes 2 cycles off.</p>
 runs in some of them; the trace leaves out the others.</p>
 <p><b>State machines.</b> Up to four run together, and share the pins, the IRQ flags and the 32
 instructions of memory. The buttons SM0 to SM3 choose the one that the window shows.</p>
-<p><b>Limits.</b> The RP2040 is simulated, with one of its two PIO blocks.</p>"""
+<p><b>Limits.</b> The RP2040 is simulated, with one of its two PIO blocks and without DMA.</p>"""
+
+DMA_TIMING = """<h3>DMA from one state machine to another</h3>
+<p>The simulator has no DMA. These numbers are for reference, measured on a Pico with pico-test/dma_latency.py: the
+system clock cycles from a PUSH to the first PULL in the other state machine that finds the word.</p>
+<table cellpadding="4">
+<tr><th align="left">What else uses the bus</th><th align="right">Cycles</th></tr>
+<tr><td>Nothing</td><td align="right"><b>6</b></td></tr>
+<tr><td>The processor, reading the PIO</td><td align="right">6 to 7</td></tr>
+<tr><td>1 other DMA channel, reading the PIO</td><td align="right">8 to 9</td></tr>
+<tr><td>1 other DMA channel, copying in memory</td><td align="right">14 to 16</td></tr>
+<tr><td>3 other DMA channels, copying in memory</td><td align="right">14 to 20</td></tr>
+<tr><td>The same, with high priority for this channel</td><td align="right">11 to 14</td></tr>
+</table>
+<p>Of four words pushed in a row, the last arrives 11 cycles after the first push: DMA keeps up with a word every
+2 cycles.</p>"""
 
 
 class Chip(QLabel):
@@ -413,6 +428,7 @@ class MainWindow(QMainWindow):
         self.a_vcd = act("Export waveform as VCD…", self._export_vcd)
         self.a_csv = act("Export trace as CSV…", self._export_csv)
         self.a_about = act("About && limitations", self._about)
+        self.a_dma = act("DMA timing (measured)", lambda: QMessageBox.about(self, "DMA timing", DMA_TIMING))
         self.a_quit = act("Quit", self.close, "Ctrl+Q")
         for a in (self.a_run, self.a_step, self.a_stepi, self.a_back, self.a_reset, self.a_bp, self.a_runfor):
             self.addAction(a)
@@ -470,6 +486,7 @@ class MainWindow(QMainWindow):
         rm.addSeparator()
         rm.addAction(self.a_bp)
         hm = menu.addMenu("&Help")
+        hm.addAction(self.a_dma)
         hm.addAction(self.a_about)
 
     # --------------------------------------------------------------- loading --
