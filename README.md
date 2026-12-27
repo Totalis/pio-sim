@@ -29,10 +29,24 @@ file, e.g. `; @sim out_count=1 autopull=true pull_threshold=8 tx=[0x55] drive0=c
 `; @sim clock_divider=15.625 fifo_join=tx status_n=4`. Edit those lines and the simulator picks
 them up; change the setup in the window and *Save* writes it back to them.
 
+### Several programs and state machines
+A file can have several programs. State machine 0 runs the first one, or the one in `program=`. A line with `sm=` adds another
+state machine, from 1 to 3, and has its settings and TX words:
+
+    ; @sim out_base=0 tx=[0x55]
+    ; @sim sm=1 program=uart_rx in_base=0 autopush=true push_threshold=8
+
+- `sm=1` alone adds one that runs the first program. State machines with the same program share its instructions.
+- `inputs`, `driveN` and `sync_bypass` are for all state machines, so they go on lines without `sm=`.
+- The programs in use are loaded in the order of the file from address 0, or at their `.origin`. Together they have to fit in
+  32 instructions. The PC is the address in memory, and `start_pc` counts from the start of the program. The Pico SDK loads
+  programs at the end of memory instead, unless they have an `.origin`.
+- Errors in a program that no state machine runs are shown as warnings.
+
 ## Conventions and limits
 - Every clock cycle is its own step: an instruction takes one cycle and each `[delay]` cycle after it is shown separately (status chip `DELAY k/n`, dashed `delay [n]` box in the PC row).
 - A pin written by an instruction changes at the start of that instruction's cycle and holds through its delay.
-- One state machine is simulated.
+- The window shows state machine 0 for now. Others run along with it, and share the pins and IRQ flags.
 - *Step cycle* is one cycle of the system clock. With a clock divider, *Step instr* runs up to the next instruction, and the trace counts the skipped cycles as part of the row before them. The divider is rounded to 1/256, as in the hardware.
 - Pins that are mapped by a change while the program runs keep their direction, as on the hardware. "Mapped pins start as outputs" is for the reset.
 - Stepping back past a change of the settings, an IRQ flag, or a stop, restart or executed instruction undoes that too.
@@ -46,7 +60,7 @@ them up; change the setup in the window and *Save* writes it back to them.
 - A value written to a pin while it is an input is kept, and drives the pin once it becomes an output (open-drain buses rely on this).
 
 ## Layout
-`pioasm.py` assembler · `engine.py` session around a `pioemu.PioBlock` (history, inputs, trace) · `simfile.py` `@sim` headers ·
+`pioasm.py` assembler · `engine.py` session around a `pioemu.PioBlock` (history, inputs, trace) · `simfile.py` `@sim` headers · `loader.py` which program runs where ·
 `editor.py` `widgets.py` `waveform.py` `tables.py` `dialogs.py` `main_window.py` UI · `tests/` (`pytest`) ·
 `pico-test/` comparison with a real Pico ([how to run it](pico-test/README.md)).
 

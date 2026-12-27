@@ -146,6 +146,7 @@ class ListingTable(QTableWidget):
 
     def __init__(self):
         super().__init__(0, len(self.HEAD))
+        self._offset = 0  # address of the first row
         self.setHorizontalHeaderLabels(self.HEAD)
         self.verticalHeader().hide()
         self.setShowGrid(False)
@@ -159,6 +160,7 @@ class ListingTable(QTableWidget):
         self.mono = T.mono(9.5)
 
     def load(self, program):
+        self._offset = program.offset
         self.setRowCount(0)
         for ins in program.instructions:
             r = self.rowCount()
@@ -181,7 +183,8 @@ class ListingTable(QTableWidget):
                 self.setItem(r, c, it)
 
     def highlight(self, pc: int):
-        if 0 <= pc < self.rowCount():
-            self.selectRow(pc)
+        row = pc - self._offset
+        if 0 <= row < self.rowCount():
+            self.selectRow(row)
         else:
             self.clearSelection()

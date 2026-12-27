@@ -23,7 +23,7 @@ class StateMachine:
         self.hw, self.n = hw, n
         self.clkdiv, self.execctrl, self.shiftctrl, self.pinctrl = 1 << 16, 31 << 12, 3 << 18, 5 << 26
         self.pc = self.x = self.y = self.isr = self.isrc = self.osr = self.delay = 0
-        self.osrc, self.latch = 32, None
+        self.osrc, self.latch, self.every = 32, None, 1
         self.waiting = self.sticky = None  # flag of an IRQ WAIT; latest write to the pins
         self.delay_after, self.fresh = 0, False
         self.tx, self.rx = deque(), deque()
@@ -61,14 +61,17 @@ class StateMachine:
         if self.autopull and self.osrc >= self.pull_at and self.tx:
             self.osr, self.osrc = self.tx.popleft(), 0
 
+    def end_wait(self):
+        """With a slow clock, an IRQ WAIT ends as soon as its flag is clear, also in between cycles (measured)."""
+        if self.waiting is not None and not self.hw.irq >> self.waiting & 1:
+            self.waiting = None
+            self.delay = self.delay_after
+
     def tick(self):
         if self.waiting is not None:
-            if self.hw.irq >> self.waiting & 1:
-                self.finish_writes()
-                self.refill()
-                return
-            self.waiting = None  # which takes no time with a slow clock (measured)
-            self.delay = self.delay_after
+            self.finish_writes()
+            self.refill()
+            return
         if self.delay:
             self.delay -= 1
             self.finish_writes()
@@ -127,7 +130,7 @@ class StateMachine:
         elif major == 1 and a & 3 == 2:
             met = self.hw.irq >> self.flag(b) & 1 == low >> 7
             if met and low >> 7:
-                self.hw.irq &= ~(1 << self.flag(b))
+                self.hw.irq_clear |= 1 << self.flag(b)
             return met
         elif major == 1:
             pin = b if a & 3 == 0 else (b + self.field(15, 5)) % 32
@@ -185,9 +188,9 @@ class StateMachine:
                 self.store({1: "x", 2: "y", 4: "exec", 5: "pc"}[a], v)
         elif major == 6:
             if low & 0x40:
-                self.hw.irq &= ~(1 << self.flag(b))
+                self.hw.irq_clear |= 1 << self.flag(b)
             else:
-                self.hw.irq |= 1 << self.flag(b)
+                self.hw.irq_set |= 1 << self.flag(b)
                 if low & 0x20:
                     self.waiting = self.flag(b)
         elif major == 7:
@@ -229,6 +232,7 @@ class Hardware:
     def reset(self):
         self.mem = [0] * 32
         self.out = self.oe = self.bypass = self.enabled = self.irq = 0
+        self.irq_set = self.irq_clear = 0
         self.sms = [StateMachine(self, n) for n in range(4)]
         self.past = None
 
@@ -246,15 +250,25 @@ class Hardware:
 
     def seen(self, age):
         if self.past is None:  # a slow clock, or not running
-            return self.pads(self.out, self.oe)
+            return self.pads(*self.before)
         late, early = self.past[max(0, len(self.past) - age)], self.past[max(0, len(self.past) + 2 - age)]
         return self.pads(*late) & ~self.bypass | self.pads(*early) & self.bypass
 
     def advance(self):
-        sm = self.sms[0]
-        while self.enabled == 1 and self.now >= self.next_tick:
-            sm.tick()
-            sm.finish_writes()  # the cycles that the clock divider skips do so too (measured)
+        running = [sm for sm in self.sms if self.enabled >> sm.n & 1]
+        while running and self.now >= self.next_tick:
+            self.before = self.out, self.oe  # what all of them see
+            for sm in running:
+                if self.ticks % sm.every == 0:
+                    sm.tick()
+                else:
+                    sm.finish_writes()
+            self.irq = self.irq & ~self.irq_clear | self.irq_set  # setting a flag wins
+            self.irq_set = self.irq_clear = 0
+            for sm in running:  # the cycles that the clock divider skips do this too (measured)
+                sm.finish_writes()
+                sm.end_wait()
+            self.ticks += 1
             self.next_tick += self.period
 
     def __getitem__(self, addr):
@@ -277,9 +291,9 @@ class Hardware:
             return self.irq
         if o in (0x3C, 0x40):
             return (self.out if o == 0x3C else self.oe) & 0x3FFFFFFF
-        if o == 0xD4:
+        if o in (0xD4, 0xEC, 0x104, 0x11C):
             self.now += 0.1  # reading takes time
-            return self.sms[0].pc
+            return self.sms[(o - 0xD4) // 24].pc
         return self.regs.get(addr, 0)
 
     def __setitem__(self, addr, v):
@@ -292,10 +306,10 @@ class Hardware:
             sm = self.sms[(o - 0x10) // 4]
             if len(sm.tx) < sm.tx_size:
                 sm.tx.append(v)
-        elif o == 0x30:
-            self.irq &= ~v
-        elif o == 0x34:
-            self.irq |= v & 255
+        elif o in (0x30, 0x34):
+            self.irq = self.irq & ~v if o == 0x30 else self.irq | v & 255
+            for sm in self.sms:
+                sm.end_wait()
         elif o == 0x38:
             self.bypass = v
         elif 0x48 <= o < 0xC8:
@@ -303,6 +317,7 @@ class Hardware:
         elif 0xC8 <= o < 0x128:
             sm, reg = self.sms[(o - 0xC8) // 24], (o - 0xC8) % 24
             if reg == 16:
+                self.before = self.out, self.oe
                 sm.run(v & 0xFFFF, True)
                 sm.delay = 0
             else:
@@ -312,10 +327,14 @@ class Hardware:
                 setattr(sm, {0: "clkdiv", 4: "execctrl", 8: "shiftctrl", 20: "pinctrl"}[reg], v)
         elif o == 0:
             self.enabled = v & 15
-            if self.enabled == 7:
+            if self.enabled and self.dma:
                 self.run_fast()
-            elif self.enabled == 1:
-                self.period = (self.sms[0].clkdiv >> 16) / 125
+            elif self.enabled:
+                dividers = [sm.clkdiv >> 16 for sm in self.sms if v >> sm.n & 1]
+                self.period = min(dividers) / 125
+                for sm in self.sms:
+                    sm.every = (sm.clkdiv >> 16) // min(dividers)
+                self.ticks = 0
                 self.next_tick = self.now + self.first_tick * self.period
         else:
             self.regs[addr] = v

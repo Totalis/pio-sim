@@ -1,6 +1,6 @@
 import pytest
 
-from pio_sim.pioasm import assemble, disassemble, evaluate
+from pio_sim.pioasm import AsmError, assemble, disassemble, evaluate, place_programs
 
 # Adapted from Raspberry Pi's pico-examples (BSD-3-Clause), see THIRD-PARTY-NOTICES
 BLINK = """
@@ -321,3 +321,65 @@ def test_disassembly_assembles_back_to_the_same_opcode(directive):
 def test_disassembly_of_reserved_encodings():
     for opcode in (0x4080, 0x8001, 0xA018, 0xA080 | 4, 0xE0E0):
         assert disassemble(opcode) == f".word 0x{opcode:04X}"
+
+
+TWO = """
+.define N 2
+.program one
+.define M 3
+again: set x, N [M]
+jmp again
+.program two
+.side_set 1
+again: nop side 1
+set y, N side 0
+.wrap
+jmp again side 1
+"""
+
+
+def test_several_programs():
+    res = assemble(TWO)
+    assert res.ok and [p.name for p in res.programs] == ["one", "two"] and res.program is res.programs[0]
+    one, two = res.programs
+    assert one.opcodes == [0xE322, 0x0000] and one.side_set.count == 0
+    assert two.opcodes == [0xB042, 0xE042, 0x1000] and (two.wrap_target, two.wrap_top) == (0, 1)
+    assert two.labels == {"again": 0} and two.defines == {"N": 2}  # M belongs to the other program
+    res = assemble(TWO.replace("set y, N", "set y, M"))
+    assert not res.ok and res.program is res.programs[0] and res.errors[0].program == 1
+
+
+@pytest.mark.parametrize("second, message", [(".program one\nnop", "twice"), (".program two", "No instructions")])
+def test_mistakes_in_a_second_program(second, message):
+    res = assemble(f".program one\nnop\n{second}\n")
+    assert [message in d.message for d in res.errors] == [True]
+
+
+def test_programs_are_placed_in_order_around_those_with_an_origin():
+    source = ".program a\nl: jmp l\n" + "nop\n" * 9 + ".program b\n.origin 4\nnop\nl: jmp x--, l\n"
+    source += ".program c\nnop\nnop\nl: jmp l\nout pc, 5\n.wrap\n"
+    a, b, c = place_programs(assemble(source).programs)
+    assert (a.offset, b.offset, c.offset) == (6, 4, 0)
+    assert a.opcodes[0] == 0x0006 and b.opcodes == [0xA042, 0x0045] and c.opcodes == [0xA042, 0xA042, 0x0002, 0x60A5]
+    assert (a.wrap_target, a.wrap_top, a.labels) == (6, 15, {"l": 6})
+    assert a.at(6).text == "jmp l" and a.at(5) is None and a.at(16) is None
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        ".program a\n" + "nop\n" * 20 + ".program b\n" + "nop\n" * 13,
+        ".program a\n.origin 31\nnop\nnop",
+        ".program a\n.origin 3\nnop\n.program b\n.origin 2\nnop\nnop",
+    ],
+)
+def test_programs_without_room(source):
+    with pytest.raises(AsmError, match="No room"):
+        place_programs(assemble(source).programs)
+
+
+def test_sim_lines_for_other_state_machines():
+    res = assemble("; @sim out_base=1\n; @sim sm=2 tx=[1, 2] out_base=3\n; @sim sm=1\n; @sim sm=0 in_base=4\nnop")
+    assert res.sim_directives == {
+        "out_base": "1", "2.sm": "2", "2.tx": "[1, 2]", "2.out_base": "3", "1.sm": "1", "in_base": "4"
+    }

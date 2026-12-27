@@ -13,7 +13,7 @@ instruction (JMP, WAIT, IN, OUT, PUSH, PULL, MOV, IRQ, SET, NOP).
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional
 
 
@@ -22,6 +22,7 @@ class Diagnostic:
     line: int  # 1-based source line (0 = whole program)
     message: str
     severity: str = "error"  # "error" | "warning"
+    program: Optional[int] = None  # index of the program that it is about; None = the whole file
 
 
 class AsmError(Exception):
@@ -61,6 +62,8 @@ class Instruction:
 
 @dataclass
 class Program:
+    """A program, at the addresses from ``offset`` on. The assembler makes these from address 0, see place_programs()."""
+
     name: str = "program"
     instructions: List[Instruction] = field(default_factory=list)
     wrap_target: int = 0
@@ -69,6 +72,12 @@ class Program:
     origin: Optional[int] = None
     labels: Dict[str, int] = field(default_factory=dict)
     defines: Dict[str, int] = field(default_factory=dict)
+    offset: int = 0
+    line: int = 0  # of its .program directive, if any
+
+    def at(self, addr: int) -> Optional[Instruction]:
+        """Its instruction at an address, or None if that is outside of the program."""
+        return self.instructions[addr - self.offset] if 0 <= addr - self.offset < len(self.instructions) else None
 
     @property
     def opcodes(self) -> List[int]:
@@ -83,9 +92,13 @@ class Program:
 
 @dataclass
 class AsmResult:
-    program: Optional[Program]
+    program: Optional[Program]  # the first one, if it has no errors
     diagnostics: List[Diagnostic]
-    sim_directives: Dict[str, str]  # parsed from "; @sim key=value" comments
+    # Parsed from "; @sim key=value" comments. The keys of a line for state machine 1 start with "1.",
+    # and such a line has at least the key "1.sm". Those of state machine 0 are as they are.
+    sim_directives: Dict[str, str]
+    programs: List[Program] = field(default_factory=list)  # all of them, also those with errors
+    machines: Dict[int, Program] = field(default_factory=dict)  # what each state machine runs, see loader.link()
 
     @property
     def errors(self) -> List[Diagnostic]:
@@ -283,14 +296,17 @@ class _Assembler:
         self.symbols: Dict[str, int] = {}
         self.stmts: List[_Stmt] = []
         self.sim: Dict[str, str] = {}
+        self.programs: List[Program] = []  # those that have been completed
+        self.globals: Dict[str, int] = {}  # defines from before the first .program
         self.seen_program = False
+        self._wrap_seen = False
 
     # -- helpers ----------------------------------------------------------- #
     def err(self, line: int, msg: str):
-        self.diags.append(Diagnostic(line, msg, "error"))
+        self.diags.append(Diagnostic(line, msg, "error", len(self.programs)))
 
     def warn(self, line: int, msg: str):
-        self.diags.append(Diagnostic(line, msg, "warning"))
+        self.diags.append(Diagnostic(line, msg, "warning", len(self.programs)))
 
     def ev(self, text: str, line: int, *, lo=None, hi=None, what="value") -> int:
         try:
@@ -336,17 +352,21 @@ class _Assembler:
                 i += 1
             yield lineno, "".join(out).strip()
         if code_block_line:
-            self.err(code_block_line, "Code block is not closed with '%}'")
+            self.diags.append(Diagnostic(code_block_line, "Code block is not closed with '%}'"))
 
     def collect_sim(self, comment: str):
         m = re.match(r"\s*@sim\b(.*)$", comment)
         if not m:
             return
-        for part in re.finditer(r"([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(\[[^\]]*\]|\S+)", m.group(1)):
-            self.sim[part.group(1).lower()] = part.group(2)
+        found = re.finditer(r"([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(\[[^\]]*\]|\S+)", m.group(1))
+        pairs = {part.group(1).lower(): part.group(2) for part in found}
+        number = pairs.pop("sm", "0")
+        if number != "0":
+            self.sim[f"{number}.sm"] = number
+            pairs = {f"{number}.{key}": value for key, value in pairs.items()}
+        self.sim.update(pairs)
 
     def pass1(self):
-        sideset_locked = False
         for lineno, text in self.strip_comments():
             # peel off any labels
             while text:
@@ -364,19 +384,13 @@ class _Assembler:
                 continue
             if text.startswith("."):
                 try:
-                    stop = self.directive(lineno, text, sideset_locked)
+                    self.directive(lineno, text)
                 except AsmError as e:
                     self.err(lineno, e.message)
-                    stop = False
-                if stop:
-                    break
-                if text.lower().startswith(".word"):
-                    sideset_locked = True
                 continue
-            sideset_locked = True
             self.stmts.append(_Stmt(lineno, text, len(self.stmts)))
 
-    def directive(self, lineno: int, text: str, sideset_locked: bool) -> bool:
+    def directive(self, lineno: int, text: str):
         m = re.match(r"(\.[A-Za-z_]+)\s*(.*)$", text)
         if not m:
             raise AsmError(f"Cannot parse directive '{text}'")
@@ -384,17 +398,24 @@ class _Assembler:
         p = self.program
         if name == ".program":
             if self.seen_program:
-                self.warn(lineno, "Only the first .program is simulated; the rest is ignored")
-                return True
+                self.finish_program()
+                p = self.program = Program(defines=dict(self.globals))
+                self.symbols = dict(self.globals)
+                self.stmts = []
+                self._wrap_seen = False
+            else:
+                self.globals = dict(p.defines)
+            self.seen_program = True
+            p.line = lineno
             if not arg:
                 raise AsmError(".program needs a name")
             p.name = arg.split()[0]
-            self.seen_program = True
+            if any(q.name == p.name for q in self.programs):
+                raise AsmError(f"Program '{p.name}' defined twice")
         elif name == ".origin":
             p.origin = self.ev(arg, lineno, lo=0, hi=31, what="origin")
-            self.warn(lineno, ".origin is ignored; the program is simulated from address 0")
         elif name == ".side_set":
-            if sideset_locked:
+            if self.stmts:
                 raise AsmError(".side_set must come before the first instruction")
             parts = arg.split()
             if not parts:
@@ -430,17 +451,22 @@ class _Assembler:
             pass
         else:
             self.warn(lineno, f"Directive {name} is not supported and was ignored")
-        return False
 
     # -- pass 2: encode ----------------------------------------------------- #
     def run(self) -> AsmResult:
-        self._wrap_seen = False
         self.pass1()
+        self.finish_program()
+        first_is_bad = any(d.severity == "error" and not d.program for d in self.diags)
+        return AsmResult(None if first_is_bad else self.programs[0], sorted(self.diags, key=lambda d: d.line),
+                         self.sim, self.programs)
+
+    def finish_program(self):
+        """Encode the statements of the current program, now that all of its labels are known."""
         p = self.program
         n = len(self.stmts)
         if n > 32:
             self.err(self.stmts[32].line, f"Program has {n} instructions; PIO memory holds 32")
-        if n == 0 and not any(d.severity == "error" for d in self.diags):
+        if n == 0 and not any(d.severity == "error" and d.program in (None, len(self.programs)) for d in self.diags):
             self.err(0, "No instructions")
         for st in self.stmts[:32]:
             try:
@@ -454,8 +480,7 @@ class _Assembler:
                 self.err(0, ".wrap_target is after the last instruction")
             if p.wrap_top < p.wrap_target:
                 self.warn(0, ".wrap is before .wrap_target")
-        return AsmResult(p if not any(d.severity == "error" for d in self.diags) else None,
-                         sorted(self.diags, key=lambda d: d.line), self.sim)
+        self.programs.append(p)
 
     def encode(self, st: _Stmt) -> Instruction:
         line = st.line
@@ -671,13 +696,54 @@ def disassemble(opcode: int, side_set: Optional[SideSet] = None) -> str:
     return text + (f" [{delay}]" if delay else "")
 
 
+def _relocate(program: Program, offset: int) -> Program:
+    """The program at another offset. Like the SDK, this only changes the targets of JMP instructions."""
+    by = offset - program.offset
+    if not by:
+        return program
+    return replace(
+        program,
+        instructions=[
+            replace(i, addr=i.addr + by, opcode=i.opcode + by if i.opcode >> 13 == 0 else i.opcode)
+            for i in program.instructions
+        ],
+        wrap_target=program.wrap_target + by,
+        wrap_top=program.wrap_top + by,
+        labels={name: addr + by for name, addr in program.labels.items()},
+        offset=offset,
+    )
+
+
+def place_programs(programs: List[Program]) -> List[Program]:
+    """Give each program its place in the 32 instructions of memory: at its .origin if it has one, and
+    the others in order at the lowest address where they fit. Raises AsmError when they do not."""
+    taken = [False] * 32
+    placed: List[Optional[Program]] = [None] * len(programs)
+    for i in sorted(range(len(programs)), key=lambda i: programs[i].origin is None):
+        p, n = programs[i], len(programs[i])
+        if p.origin is None:
+            offsets = [a for a in range(33 - n) if not any(taken[a:a + n])]
+            if not offsets:
+                total = sum(map(len, programs))
+                raise AsmError(f"No room for program '{p.name}': the programs in use have {total} instructions, "
+                               "and PIO memory holds 32", p.line)
+            offset = offsets[0]
+        else:
+            offset = p.origin
+            if offset + n > 32 or any(taken[offset:offset + n]):
+                raise AsmError(f"No room for program '{p.name}' at its .origin {offset}", p.line)
+        taken[offset:offset + n] = [True] * n
+        placed[i] = _relocate(p, offset)
+    return placed
+
+
 def assemble_instruction(text: str, program: Program) -> int:
     """The opcode of a single instruction that uses the side-set, labels and defines of ``program``.
     A number is taken as the opcode itself. Raises AsmError."""
     asm = _Assembler("")
     asm.program = program
     asm.symbols = {**program.labels, **program.defines}
-    asm.stmts = [_Stmt(0, "", n) for n in range(len(program))]  # what a jump can go to
+    asm.stmts = [_Stmt(0, "", n) for n in range(program.offset + len(program))]  # what a jump can go to
     text = re.split(r";|//", text)[0].strip()
     if re.match(r"\d", text):
         text = ".word " + text

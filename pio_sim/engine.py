@@ -5,15 +5,15 @@
   * a history, for stepping back;
   * a halt with an explanation when a program runs into an address without an instruction.
 
-Each ``Machine`` is one state machine of the block, with its own program settings, TX feed queue,
-RX log and trace.
+Each ``Machine`` is one state machine of the block, with its own program, settings, TX feed queue,
+RX log and trace. Those with the same program share its instructions in memory.
 """
 
 from __future__ import annotations
 
 from bisect import bisect_right
 from collections import deque
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from pioemu import (
@@ -28,7 +28,7 @@ from pioemu import (
     StateMachineControl,
 )
 
-from .pioasm import Instruction, Program, disassemble
+from .pioasm import Instruction, Program, disassemble, place_programs
 
 MAX_TRACE = 200_000  # cycles kept for the waveform and the trace
 MAX_HISTORY = 100_000  # cycles that can be stepped back; each takes over 1 KB
@@ -48,7 +48,7 @@ class SMConfig:
     set_count: int = 1
     sideset_base: int = 0
     jmp_pin: int = 0
-    sync_bypass: int = 0  # mask of the pins whose input synchronizer is bypassed
+    sync_bypass: int = 0  # mask of the pins whose input synchronizer is bypassed: the same for all state machines
     shift_isr_right: bool = True
     shift_osr_right: bool = True
     autopush: bool = False
@@ -62,7 +62,7 @@ class SMConfig:
     inline_out_en: bool = False  # OUT and MOV only write to the pins if data bit out_en_sel is 1
     out_en_sel: int = 0
     clock_divider: float = 1.0
-    start_pc: int = 0
+    start_pc: int = 0  # counted from the start of the program
     outputs_init: bool = True  # pins mapped to OUT/SET/side-set start as outputs
     init_x: int = 0
     init_y: int = 0
@@ -83,6 +83,15 @@ class SMConfig:
 
 # Settings that only matter when the program starts. The others can be changed while it runs.
 STARTUP_SETTINGS = ("start_pc", "outputs_init", "init_x", "init_y", "init_isr", "init_osr")
+
+
+@dataclass
+class MachineSetup:
+    """What a file says about one state machine."""
+
+    config: SMConfig = field(default_factory=SMConfig)
+    tx: List[int] = field(default_factory=list)
+    program: str = ""  # name of the program that it runs; empty = the first one in the file
 
 
 def round_divider(value: float) -> float:
@@ -210,6 +219,7 @@ class Machine:
         self.session = session
         self.number = number
         self.program = program
+        self.program_name = ""  # as chosen in the file, see MachineSetup
         self.config = config  # use configure() to change it while the program runs
         self.tx_queue: List[int] = []
         self.auto_feed = True
@@ -220,6 +230,9 @@ class Machine:
         self.tx_pos = 0  # how many words of the TX feed queue have been consumed
         self.rx_log: List[Tuple[int, int]] = []  # (clock, value)
         self.trace: List[TraceEntry] = []
+
+    def setup(self) -> MachineSetup:
+        return MachineSetup(replace(self.config), list(self.tx_queue), self.program_name)
 
     # -- what the block needs to know --------------------------------------- #
     def _block_config(self) -> StateMachineConfig:
@@ -257,7 +270,7 @@ class Machine:
         c = self.config
         osr = {"output_shift_register": ShiftRegister(c.init_osr & MASK32, 0)} if c.init_osr else {}
         return State(
-            program_counter=c.start_pc,
+            program_counter=self.program.offset + c.start_pc,
             x_register=c.init_x & MASK32,
             y_register=c.init_y & MASK32,
             input_shift_register=ShiftRegister(c.init_isr & MASK32, 0),
@@ -330,7 +343,10 @@ class Machine:
 
     def _instruction(self, pc: int, supplied: Optional[int]) -> Optional[Instruction]:
         """The instruction at ``pc``, or the one supplied there through EXEC or by hand."""
-        own = self.program.instructions[pc] if 0 <= pc < len(self.program) else None
+        own = self.program.at(pc)
+        if own is None and pc in self.session.memory:  # in the program of another state machine
+            other = self.session.memory[pc]
+            own = replace(other, text=disassemble(other.opcode, self.program.side_set))
         if supplied is None:
             return own
         return Instruction(pc, supplied, own.line if own else 0, disassemble(supplied, self.program.side_set))
@@ -408,10 +424,14 @@ class Machine:
         Those in STARTUP_SETTINGS take effect at the next reset. Before the first cycle there is
         nothing to preserve, so then this resets. Stepping back undoes a change."""
         session, old, self.config = self.session, self._block_config(), config
+        for m in session.machines:
+            if m.config.sync_bypass != config.sync_bypass:
+                m.config = replace(m.config, sync_bypass=config.sync_bypass)
         if session.clock == 0:
-            running = self.enabled
+            stopped = [m for m in session.machines if not m.enabled]
             session.reset()
-            self.set_running(running)
+            for m in stopped:
+                m.set_running(False)
             return
         new = self._block_config()
         if new.clock_divider != old.clock_divider:
@@ -545,19 +565,51 @@ class Machine:
 
 class Session:
     def __init__(self, program: Program, config: Optional[SMConfig] = None):
-        self.machines = [Machine(self, 0, program, config or SMConfig())]
+        """With a single state machine; use load() for others."""
+        self.machines: List[Machine] = []
+        self.selected = 0  # number of the state machine that the window shows
         # External input timeline: pin -> [(clock, level 0/1 | Wave | Pattern)], ascending.
         # A change made at clock t applies from t onward, so it is visible immediately
         # (paused or running) and is undone by stepping back past t.
         self._in_events: Dict[int, List[Tuple[int, object]]] = {}
-        self.reset()
+        self.load({0: MachineSetup(config or SMConfig())}, {0: place_programs([program])[0]})
 
     # -- lifecycle --------------------------------------------------------- #
-    def set_program(self, program: Program):
-        self.sm.program = program
+    def load(self, setups: Dict[int, MachineSetup], programs: Dict[int, Program]):
+        """Use these state machines, by their number, and reset. The programs have their place in
+        memory already, see place_programs()."""
+        old = {m.number: m for m in self.machines}
+        sync_bypass = setups[min(setups)].config.sync_bypass
+        self.machines = []
+        for number, setup in sorted(setups.items()):
+            setup.config.sync_bypass = sync_bypass
+            m = old.get(number) or Machine(self, number, programs[number], setup.config)
+            m.program, m.config = programs[number], setup.config
+            m.program_name, m.tx_queue = setup.program, list(setup.tx)
+            self.machines.append(m)
+        if self.selected not in setups:
+            self.selected = min(setups)
         self.reset()
 
+    def same_code(self, programs: Dict[int, Program]) -> bool:
+        """Whether these are the programs that are loaded, apart from their text."""
+
+        def code(p: Program):
+            return p.opcodes, p.offset, p.wrap_target, p.wrap_top, p.side_set
+
+        return {m.number: code(m.program) for m in self.machines} == {n: code(p) for n, p in programs.items()}
+
+    def update_text(self, programs: Dict[int, Program]):
+        """Replace the programs by ones with the same code."""
+        for m in self.machines:
+            m.program = programs[m.number]
+        self._update_memory()
+
+    def _update_memory(self):
+        self.memory: Dict[int, Instruction] = {i.addr: i for m in self.machines for i in m.program.instructions}
+
     def reset(self):
+        self._update_memory()
         self._rebase_inputs()
         self.halted: Optional[str] = None
         self.history: List[Snapshot] = []
@@ -568,8 +620,9 @@ class Session:
             if m.config.outputs_init:
                 directions |= m.output_pins()
         self._sync_bypass = self.sm.config.sync_bypass
+        contents = [self.memory[a].opcode if a in self.memory else None for a in range(max(self.memory, default=0) + 1)]
         self.block = PioBlock(
-            self.sm.program.opcodes or [0],  # step() does not run an empty program
+            [opcode or 0 for opcode in contents],
             {m.number: m._block_config() for m in self.machines},
             initial_state=BlockState(
                 input_values=self.effective_inputs(0),
@@ -578,19 +631,26 @@ class Session:
             ),
             input_sync_bypass=self._sync_bypass,
         )
+        if None in contents:  # so that running into a gap between programs is noticed
+            self.block.state = replace(self.block.state, opcodes=tuple(contents))
 
     def _update_sync_bypass(self):
         """Continue with another setting for the input synchronizers, which PioBlock keeps outside of its state."""
         if self.sm.config.sync_bypass != self._sync_bypass:
             self._sync_bypass = self.sm.config.sync_bypass
             st = self.block.state
-            self.block = PioBlock(st.opcodes, st.configs, initial_state=st, input_sync_bypass=self._sync_bypass)
+            opcodes = [opcode or 0 for opcode in st.opcodes]
+            self.block = PioBlock(opcodes, st.configs, initial_state=st, input_sync_bypass=self._sync_bypass)
+            self.block.state = st
 
     # -- accessors --------------------------------------------------------- #
     @property
     def sm(self) -> Machine:
         """The state machine that the window shows."""
-        return self.machines[0]
+        return self.machine(self.selected)
+
+    def machine(self, number: int) -> Machine:
+        return next(m for m in self.machines if m.number == number)
 
     @property
     def clock(self) -> int:
@@ -719,7 +779,7 @@ class Session:
         or spend one of an instruction's delay cycles. False if halted."""
         if self.halted:
             return False
-        if not self.sm.program:
+        if not all(m.program for m in self.machines):
             self.halted = "There is no program to run"
             return False
         now = Snapshot(
@@ -731,8 +791,12 @@ class Session:
             cycle = self.block.step()
         except EmulationError:
             self._restore(now)
-            pc, n = self.sm.state.program_counter, len(self.sm.program)
-            self.halted = f"PC {pc} is outside the program (0..{n - 1})"
+            for m in self.machines:
+                pc, p = m.state.program_counter, m.program
+                if pc not in self.memory and m.reaches((pc,)):
+                    who = f"SM{m.number}: " if len(self.machines) > 1 else ""
+                    self.halted = f"{who}PC {pc} is outside the program ({p.offset}..{p.offset + len(p) - 1})"
+                    break
             return False
         self.history.append(now)
         for m in self.machines:
@@ -796,7 +860,7 @@ class Session:
         target = self.clock + n
         first = True
         while self.clock < target:
-            if not first and self.sm.reaches(breakpoints):
+            if breakpoints and not first and any(m.reaches(breakpoints) for m in self.machines):
                 return "breakpoint"
             first = False
             if not self.step():

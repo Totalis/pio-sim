@@ -5,6 +5,11 @@ Example::
 
     ; @sim out_base=0 out_count=1 autopull=true pull_threshold=8
     ; @sim tx=[0x55, 0x41] drive0=clock:16 drive1=bits:0100110:8:20
+
+These are for state machine 0, which runs the first program unless ``program=name`` says otherwise.
+A line with ``sm=`` is for another one, and adds it::
+
+    ; @sim sm=1 program=uart_rx in_base=5 autopush=true push_threshold=8
 """
 
 from __future__ import annotations
@@ -14,15 +19,22 @@ import re
 from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Tuple
 
-from .engine import FIFO_JOINS, MASK32, Pattern, SMConfig, Wave, round_divider
+from .engine import FIFO_JOINS, MASK32, MachineSetup, Pattern, SMConfig, Wave, round_divider
 
 
 @dataclass
 class SimSetup:
-    config: SMConfig = field(default_factory=SMConfig)
-    tx: List[int] = field(default_factory=list)
+    machines: Dict[int, MachineSetup] = field(default_factory=lambda: {0: MachineSetup()})  # always has number 0
     drivers: Dict[int, object] = field(default_factory=dict)
     static_inputs: int = 0
+
+    @property
+    def config(self) -> SMConfig:
+        return self.machines[0].config
+
+    @property
+    def tx(self) -> List[int]:
+        return self.machines[0].tx
 
 
 def read_source(path: str) -> Tuple[str, Optional[str]]:
@@ -98,12 +110,36 @@ _OLD_KEYS = {"input_delay"}  # settings of earlier versions, accepted in files b
 _DRIVE_KEY = re.compile(r"drive(\d+)")
 
 
+def _split_key(key: str) -> Tuple[str, str]:
+    """(state machine, setting) of a key as in AsmResult.sim_directives."""
+    number, dot, setting = key.rpartition(".")
+    return (number, setting) if dot else ("0", key)
+
+
+def _is_shared(setting: str) -> bool:
+    """Whether a setting is one for all of the state machines."""
+    return setting in ("inputs", "sync_bypass") or bool(_DRIVE_KEY.fullmatch(setting))
+
+
 def _set_key(setup: SimSetup, key: str, val: str) -> Optional[str]:
     """Apply one ``key=value``. Returns a problem message (leaving ``setup`` alone) if it is bad."""
+    number, key = _split_key(key)
+    where = "@sim" if number == "0" else f"@sim sm={number}"
+    if number not in ("0", "1", "2", "3"):
+        return f"@sim sm={number}: must be 0..3" if key == "sm" else None
+    if int(number) not in setup.machines:
+        setup.machines[int(number)] = MachineSetup(SMConfig(sync_bypass=setup.config.sync_bypass))
+    machine = setup.machines[int(number)]
     try:
         drive = _DRIVE_KEY.fullmatch(key)
-        if key == "tx":
-            setup.tx = [_to_int(x) & MASK32 for x in val.strip("[]").split(",") if x.strip()]
+        if number != "0" and _is_shared(key):
+            raise ValueError("this is for all state machines, so put it on a line without sm=")
+        if key == "sm":
+            pass
+        elif key == "program":
+            machine.program = val
+        elif key == "tx":
+            machine.tx = [_to_int(x) & MASK32 for x in val.strip("[]").split(",") if x.strip()]
         elif key == "inputs":
             setup.static_inputs = _to_int(val) & MASK32
         elif drive:
@@ -112,7 +148,7 @@ def _set_key(setup: SimSetup, key: str, val: str) -> Optional[str]:
                 raise ValueError("pin must be 0..31")
             setup.drivers[pin] = parse_driver(val)
         elif key in _CONFIG_KEYS:
-            if isinstance(getattr(setup.config, key), bool):
+            if isinstance(getattr(machine.config, key), bool):
                 v = _to_bool(val)
             elif key == "fifo_join":
                 v = val.strip().lower()
@@ -130,25 +166,37 @@ def _set_key(setup: SimSetup, key: str, val: str) -> Optional[str]:
                     raise ValueError(f"must be {lo}..{hi}")
             else:
                 v = _to_int(val) & MASK32
-            setattr(setup.config, key, v)
+            for m in setup.machines.values() if _is_shared(key) else [machine]:
+                setattr(m.config, key, v)
         elif key not in _OLD_KEYS:
-            return f"@sim: unknown key '{key}'"
+            return f"{where}: unknown key '{key}'"
     except (ValueError, IndexError) as e:
-        return f"@sim {key}={val}: {e}"
+        return f"{where} {key}={val}: {e}"
     return None
 
 
 def _clear_key(setup: SimSetup, key: str):
-    """Put one setting back to its default."""
+    """Put one setting back to its default, or remove a state machine."""
+    number, key = _split_key(key)
+    machine = setup.machines.get(int(number)) if number.isdigit() else None
+    if machine is None:
+        return
     drive = _DRIVE_KEY.fullmatch(key)
-    if key == "tx":
-        setup.tx = []
+    if number != "0" and _is_shared(key):
+        return
+    if key == "sm":
+        del setup.machines[int(number)]
+    elif key == "program":
+        machine.program = ""
+    elif key == "tx":
+        machine.tx = []
     elif key == "inputs":
         setup.static_inputs = 0
     elif drive:
         setup.drivers.pop(int(drive.group(1)), None)
     elif key in _CONFIG_KEYS:
-        setattr(setup.config, key, getattr(SMConfig(), key))
+        for m in setup.machines.values() if _is_shared(key) else [machine]:
+            setattr(m.config, key, getattr(SMConfig(), key))
 
 
 def parse(directives: Dict[str, str]) -> Tuple[SimSetup, List[str]]:
@@ -183,25 +231,37 @@ def format_divider(value: float) -> str:
     return f"{value:.8f}".rstrip("0").rstrip(".")  # exact: 1/256 has 8 decimals
 
 
+def _format_machine(machine: MachineSetup) -> List[str]:
+    default = SMConfig()
+    program = [f"program={machine.program}"] if machine.program else []
+    return program + [
+        f"{k}={_format_setting(k, v)}" for k, v in machine.config.to_dict().items() if v != getattr(default, k)
+    ]
+
+
+def _format_tx(machine: MachineSetup) -> List[str]:
+    return ["tx=[" + ", ".join(f"0x{w:X}" for w in machine.tx) + "]"] if machine.tx else []
+
+
 def format_header(setup: SimSetup) -> str:
     """Render a setup as ``; @sim`` comment lines (only non-default values)."""
-    default = SMConfig()
-    items = []
-    for k, v in setup.config.to_dict().items():
-        if v != getattr(default, k):
-            items.append(f"{k}={_format_setting(k, v)}")
     lines = []
+    items = _format_machine(setup.machines[0])
     if items:
         lines.append("; @sim " + " ".join(items))
-    extra = []
-    if setup.tx:
-        extra.append("tx=[" + ", ".join(f"0x{w:X}" for w in setup.tx) + "]")
+    extra = _format_tx(setup.machines[0])
     if setup.static_inputs:
         extra.append(f"inputs=0x{setup.static_inputs:X}")
     for pin in sorted(setup.drivers):
         extra.append(f"drive{pin}={format_driver(setup.drivers[pin])}")
     if extra:
         lines.append("; @sim " + " ".join(extra))
+    for number, machine in sorted(setup.machines.items()):
+        if number:
+            items = [i for i in _format_machine(machine) if not i.startswith("sync_bypass=")]
+            lines.append(" ".join([f"; @sim sm={number}", *items]))
+            if machine.tx:
+                lines.append(" ".join([f"; @sim sm={number}", *_format_tx(machine)]))
     return "\n".join(lines)
 
 

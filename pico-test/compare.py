@@ -7,6 +7,7 @@
 Random programs run on the Pico and in the simulator (pio_sim, which uses pioemu).
   slow   the program counter, pins, directions, IRQ flags and FIFO levels are compared after every cycle
   wide   like slow, with outputs mapped to any pins, wrapping past GPIO31; no pins are read
+  multi  like slow, with two to four state machines that share the pins, the IRQ flags and up to two programs
   inside like wide, but every pin stays an input: safe when something is connected
   fast   at full speed, including the input delay: what a second state machine sees on the pins
 At the end, X, Y, the shift registers, their counters and the FIFOs are compared.
@@ -24,8 +25,8 @@ from pathlib import Path
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent))
 
-from pio_sim.engine import Session, SMConfig  # noqa: E402
-from pio_sim.pioasm import Instruction, Program, SideSet, disassemble  # noqa: E402
+from pio_sim.engine import MachineSetup, Session, SMConfig  # noqa: E402
+from pio_sim.pioasm import Instruction, Program, SideSet, disassemble, place_programs  # noqa: E402
 
 M = 0xFFFFFFFF
 CHIP_PINS = 0x3FFFFFFF  # the RP2040 has no GPIO30 and 31
@@ -41,6 +42,7 @@ class Case:
     mode: str
     program: Program = None
     config: SMConfig = None
+    session: Session = None  # of several state machines
     call: str = ""  # what to run on the Pico
     rows: list = field(default_factory=list)  # what the emulator expects
     masks: tuple = ()
@@ -115,8 +117,8 @@ def registers(c, side_set, wrap_target, wrap_top):
     )
 
 
-def final_state(s):
-    st = s.sm.state
+def final_state(m):
+    st = m.state
     isr, osr = st.input_shift_register, st.output_shift_register
     rx, tx = list(st.receive_fifo), list(st.transmit_fifo)
     return [st.x_register, st.y_register, isr.contents, isr.counter, osr.contents, osr.counter, len(rx)] + rx + tx
@@ -248,7 +250,7 @@ def slow_case(seed, mode, cycles=48):
     final = not s.sm.delay_left and s.sm.exec_opcode is None and len(inputs) == cycles
     # Reading the registers needs both FIFOs, and an IRQ WAIT that has yet to end would hold it up
     final = final and config.fifo_join == "none" and s.sm.state.irq_wait_opcode is None
-    case.final = final_state(s) if final else None
+    case.final = final_state(s.sm) if final else None
     c = config
     regs = (c.init_x, c.init_y, c.init_isr, c.init_osr or None)
     padded = ops + [0xA042] * (32 - length)
@@ -256,6 +258,106 @@ def slow_case(seed, mode, cycles=48):
         f"slow({padded},{regs},{dirs},{c.start_pc},{stim_mask},{registers(c, side_set, wrap_target, wrap_top)},"
         f"{tx},{inputs},{acts},{final},FIRST,{PERIOD})"
     )
+    return case if inputs else None
+
+
+def multi_case(seed, cycles=48):
+    r = random.Random(f"multi {seed}")
+    case = Case(seed, "multi")
+    first = r.choice([0, 15])
+    stim = list(range(first, first + 8))
+    low, high = (8, 22) if first == 0 else (0, 14)
+    programs = []
+    for i in range(r.choice([1, 2, 2])):
+        length = r.randint(2, 10)
+
+        def op():
+            return random_op(r, length, True, stim, more=True)
+
+        side_set = random_side_set(r)
+        ops = [decorate(r, op(), side_set) for _ in range(length)]
+        wrap_top = r.randrange(1, length)
+        programs.append(build_program(r, ops, side_set, r.randrange(wrap_top + 1), wrap_top))
+        programs[-1].name = "ab"[i]
+    programs = place_programs(programs)
+    setups, runs, bypass = {}, {}, r.choice([0, 0, r.getrandbits(23)])
+    for n in range(r.randint(2, 4)):
+        runs[n] = programs[n] if n < len(programs) else r.choice(programs)
+        c = common_config(r, op, low, high, False)
+        if runs[n].side_set.count:
+            c.sideset_base = r.randint(low, high + 1 - runs[n].side_set.count)
+        c.jmp_pin, c.sync_bypass = r.choice(stim + [low]), bypass
+        c.clock_divider = r.choice([3, 3, 6]) if n else 3
+        c.fifo_join = r.choice(["none", "none", "none", "tx", "rx"])
+        c.status_sel, c.status_n = r.randrange(2), r.randrange(10)
+        c.out_sticky, c.inline_out_en, c.out_en_sel = r.random() < 0.2, r.random() < 0.2, r.randrange(3)
+        setups[n] = MachineSetup(c, [], runs[n].name)
+    dirs = r.choice([M, r.getrandbits(32)]) & ((1 << (high + 1)) - (1 << low))
+    s = case.session = Session(programs[0])
+    s.load(setups, runs)
+    contents = [s.memory[a].opcode if a in s.memory else 0xA042 for a in range(32)]
+    s.block.state = replace(s.block.state, pin_directions=dirs, pin_history=(), opcodes=tuple(contents))
+    tx = []
+    for m in s.machines:
+        m.auto_drain = m.auto_feed = False
+        tx.append([random_word(r, op) for _ in range(r.randint(0, m.tx_depth))])
+        for v in tx[-1]:
+            m.push_tx(v)
+    s.block.restart_clock_dividers()
+    stim_mask = sum(1 << n for n in stim)
+
+    def row():
+        st, latch = [m.state for m in s.machines], s.block.state.output_values
+        pcs = sum(x.program_counter << 8 * n for n, x in enumerate(st))
+        levels = sum((len(x.transmit_fifo) | len(x.receive_fifo) << 4) << 8 * n for n, x in enumerate(st))
+        directions = st[0].pin_directions
+        return [pcs, levels, latch & CHIP_PINS, directions & CHIP_PINS, latch & directions & USABLE & ~stim_mask, s.irq_flags]
+
+    inputs, acts, level = [], [], 0
+    for i in range(cycles):
+        supplied = [m.exec_opcode for m in s.machines if m.exec_opcode is not None]
+        if any(disassemble(o).startswith(".word") for o in supplied):
+            break  # reserved
+        here = row()
+        for n in stim:
+            if r.random() < 0.3:
+                level ^= 1 << n
+            s.set_input(n, level >> n & 1)
+        m = r.choice(s.machines)
+        act, popped = [m.number << 2, 0], 0
+        if m.state.receive_fifo and r.random() < 0.4:
+            popped = m.pop_rx()
+            act[0] |= 2
+        if len(m.state.transmit_fifo) < m.tx_depth and r.random() < 0.4:
+            act = [act[0] | 1, random_word(r, op)]
+            m.push_tx(act[1])
+        if r.random() < 0.15:
+            flags, on = r.getrandbits(8) & r.getrandbits(8), r.random() < 0.4
+            act[0] |= flags << (16 if on else 8)
+            for n in range(8):
+                if flags >> n & 1:
+                    s.set_irq_flag(n, on)
+        ins = m.active_instruction()
+        settle(s)
+        if not slow_step(s):
+            raise RuntimeError(f"seed {seed}: {s.halted}")
+        case.rows.append(here + [popped])
+        inputs.append(level)
+        acts += act
+        case.running.append(ins)
+    case.rows.append(row() + [0])
+    case.masks = (0x1F1F1F1F, M, CHIP_PINS, CHIP_PINS, USABLE & ~stim_mask, 255, M)
+    case.final, given = [], []
+    for m, words in zip(s.machines, tx):
+        c, st = m.config, m.state
+        final = len(inputs) == cycles and not m.delay_left and st.exec_opcode is None and st.irq_wait_opcode is None and c.fifo_join == "none"
+        case.final += final_state(m) if final else []
+        regs = (c.init_x, c.init_y, c.init_isr, c.init_osr or None)
+        p = m.program
+        ctrls = registers(c, p.side_set, p.wrap_target, p.wrap_top)[:3]
+        given.append((regs, p.offset, *ctrls, words, int(c.clock_divider) // 3, final))
+    case.final = case.final or None
+    case.call = f"multi({contents},{dirs},{stim_mask},{bypass},{given},{inputs},{acts},FIRST,{PERIOD})"
     return case if inputs else None
 
 
@@ -305,10 +407,10 @@ def fast_case(seed, mhz, samples=64):
         case.running.append(s.sm.active_instruction())
         if not s.step():
             return None
-        states.append(final_state(s) + [s.sm.state.program_counter])
+        states.append(final_state(s.sm) + [s.sm.state.program_counter])
     if any(x != states[-1] for x in states[-10:]) or not all(t.stalled or t.pc == length - 1 for t in s.sm.trace[-10:]):
         return None  # not finished: neither stalled for good nor at the last instruction
-    case.rows, case.final = [[v] for v in seen], final_state(s)
+    case.rows, case.final = [[v] for v in seen], final_state(s.sm)
     case.masks = (0xFFFF,)
     c = config
     regs = (c.init_x, c.init_y, c.init_isr, c.init_osr or None)
@@ -390,6 +492,8 @@ def differences(case, rows, final):
             return bad
     if case.final is None or case.final == final:
         return []
+    if case.session:
+        return [("end", "registers or FIFO contents", 0, 0)]
     n = case.final[6]
     names = ["X", "Y", "ISR", "ISR count", "OSR", "OSR count", "RX words"] + ["RX word"] * n + ["TX word"] * 8
     bad = [("end", name, a, b) for name, a, b in zip(names, case.final, final) if a != b]
@@ -397,28 +501,39 @@ def differences(case, rows, final):
 
 
 def describe(case, bad):
-    c, ss = case.config, case.program.side_set
     print(f"\n--- {case.mode} --seed {case.seed}: differs at cycle {bad[0][0]}")
+    if case.session:
+        for m in case.session.machines:
+            print(f"    SM{m.number}:", end="")
+            describe_program(m.program, m.config)
+    else:
+        describe_program(case.program, case.config)
+        if bad[0][0] != "end":
+            t = bad[0][0]
+            for k in range(max(0, t - 4), t):
+                print(f"    cycle {k}: {case.running[k].text}   (instruction {case.running[k].addr})")
+    for _, name, mine, theirs in bad:
+        print(f"    {name}: emulator {mine:#x}, Pico {theirs:#x}")
+
+
+def describe_program(program, c):
+    ss = program.side_set
     changed = [f"{k}={v:#x}" if isinstance(v, int) and v > 32 else f"{k}={v}" for k, v in c.to_dict().items()
                if v != getattr(SMConfig(), k) and k != "outputs_init"]
     print("   ", " ".join(changed))
     if ss.count:
         print(f"    .side_set {ss.count}{' opt' * ss.optional}{' pindirs' * ss.pindirs}")
-    for i in case.program.instructions:
-        mark = " <- .wrap" if i.addr == case.program.wrap_top else " <- .wrap_target" if i.addr == case.program.wrap_target else ""
+    for i in program.instructions:
+        mark = " <- .wrap" if i.addr == program.wrap_top else " <- .wrap_target" if i.addr == program.wrap_target else ""
         print(f"    {i.addr:2}  {i.text}{mark}")
-    if bad[0][0] != "end":
-        t = bad[0][0]
-        for k in range(max(0, t - 4), t):
-            print(f"    cycle {k}: {case.running[k].text}   (instruction {case.running[k].addr})")
-    for _, name, mine, theirs in bad:
-        print(f"    {name}: emulator {mine:#x}, Pico {theirs:#x}")
 
 
 def cause(case, bad):
     """A label to count differences by: what differs and the instruction that ran just before."""
     t = bad[0][0]
     what = "+".join(sorted({b[1] for b in bad}))
+    if case.session:
+        return what
     if t == "end" or t == 0:
         return f"{what} at the {'end' if t else 'start'}"
     ins = case.running[t - 1]
@@ -427,7 +542,7 @@ def cause(case, bad):
 
 def run_mode(pico, mode, seeds, args, first):
     build = {"slow": lambda n: slow_case(n, "slow"), "wide": lambda n: slow_case(n, "wide"),
-             "inside": lambda n: slow_case(n, "inside"), "fast": lambda n: fast_case(n, args.mhz)}[mode]
+             "inside": lambda n: slow_case(n, "inside"), "multi": multi_case, "fast": lambda n: fast_case(n, args.mhz)}[mode]
     cases = [c for c in map(build, seeds) if c]
     causes, cycles, ends, shown = Counter(), 0, 0, 0
     for i in range(0, len(cases), 20):
@@ -452,7 +567,7 @@ def run_mode(pico, mode, seeds, args, first):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--mode", choices=["slow", "wide", "inside", "fast", "all"], default="all")
+    p.add_argument("--mode", choices=["slow", "wide", "multi", "inside", "fast", "all"], default="all")
     p.add_argument("--seed", type=int, default=0, help="number of the first program")
     p.add_argument("--count", type=int, default=400, help="how many programs per mode")
     p.add_argument("--mhz", type=int, default=48, help="system clock of the full-speed test")
@@ -471,7 +586,7 @@ def main():
         pico = Pico(args.port)
     began = time.time()
     try:
-        modes = ["slow", "wide", "fast"] if args.mode == "all" else [args.mode]
+        modes = ["slow", "wide", "multi", "fast"] if args.mode == "all" else [args.mode]
         held = eval(pico.run("print(connected())"))
         if held and modes != ["inside"]:
             sys.exit("Something is connected to GPIO " + ", ".join(map(str, held)) + ". Unplug the Pico and remove it, "

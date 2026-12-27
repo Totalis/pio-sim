@@ -258,7 +258,7 @@ def test_sync_bypass_is_saved(win):
     win.config.sync_bypass.setMask(0x3)
     win.config.changed.emit()
     setup = simfile.SimSetup()
-    setup.config = win.session.sm.config
+    setup.machines[0].config = win.session.sm.config
     assert "@sim sync_bypass=0x3" in simfile.format_header(setup)
 
 
@@ -792,3 +792,57 @@ def test_editing_a_setting_in_the_source_does_not_reset(win):
     win.editor.setPlainText("; @sim out_base=2\nnop\n")
     win._assemble()
     assert win.session.clock == 1 and win.session.sm.config.out_base == 2 == win.config.out_base.value()
+
+
+TWO = "; @sim sm=1 program=b set_base=3 tx=[0x7]\n.program a\nself: jmp self\n.program b\nset pins, 1\npull\nnop\n"
+
+
+def test_a_second_state_machine_runs_and_is_saved(win, app, tmp_path):
+    win._load_source(TWO)
+    assert win._last_res.ok and [m.number for m in win.session.machines] == [0, 1]
+    assert not win._is_modified()
+    for _ in range(3):
+        win._step_once()
+    one = win.session.machines[1]
+    assert one.state.output_shift_register.contents == 7 and win.session.pin_view()[0] == 8
+    assert 3 in win.wave.shown_pins()
+    win.config.in_base.setValue(2)  # of state machine 0
+    win.path = str(tmp_path / "a.pio")
+    win._save()
+    text = (tmp_path / "a.pio").read_text()
+    assert text.startswith("; @sim in_base=2\n; @sim sm=1 program=b set_base=3\n; @sim sm=1 tx=[0x7]\n.program a")
+    assert win.session.clock == 3  # saving does not reset
+
+
+def test_breakpoint_in_the_program_of_another_state_machine(win, app):
+    win._load_source(TWO)
+    set_bp(win, 7)
+    win.speed.setCurrentIndex(win.speed.count() - 1)
+    win._toggle_run()
+    wait_until(app, lambda: not win._running)
+    assert win.session.clock == 2 and win.status_msg.text() == "Breakpoint at line 7"
+
+
+def test_editing_lines_of_another_state_machine(win):
+    win._load_source(TWO)
+    win._step_once()
+    edit(win, TWO.replace("set_base=3", "set_base=4"))
+    assert win.session.clock == 1 and win.session.machines[1].config.set_base == 4
+    edit(win, TWO.replace("program=b", "program=c"))
+    assert not win.a_run.isEnabled() and "no program 'c'" in win.problems.item(0).text()
+    assert "program=c" in simfile.format_header(win._current_setup())  # so saving does not lose it
+    edit(win, TWO)
+    assert win.a_run.isEnabled() and win.session.machines[1].program.name == "b"
+    edit(win, TWO.replace("; @sim sm=1", "; sm=1"))
+    assert len(win.session.machines) == 1 and win.a_run.isEnabled()
+
+
+def test_program_with_an_origin(win):
+    win._load_source(".program a\n.origin 8\nnop\nl: jmp l\n")
+    win._step_once()
+    assert "PC 9" in win.next_lbl.text() and win.editor.addr_map == {3: 8, 4: 9}
+    assert win.listing.currentRow() == 1 and win.listing.item(1, 1).text() == "0x0009"
+    win.exec_entry.setText("jmp l")
+    win.b_exec.click()
+    win._step_once()
+    assert not win.session.halted and win.session.sm.state.program_counter == 9

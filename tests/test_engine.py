@@ -4,7 +4,8 @@ import random
 from dataclasses import replace
 
 from pio_sim import engine, simfile
-from pio_sim.engine import SMConfig, Session, Wave
+from pio_sim.engine import MachineSetup, SMConfig, Session, Wave
+from pio_sim.loader import link
 from pio_sim.pioasm import AsmError, Program, assemble, assemble_instruction
 from tests.test_pioasm import BLINK, UART_TX, WS2812
 
@@ -607,7 +608,7 @@ def test_sim_values_out_of_range_are_reported_and_ignored():
 
 def test_apply_changes_touches_only_what_was_edited():
     from pio_sim import simfile
-    setup = simfile.SimSetup(SMConfig(out_base=5, jmp_pin=9), tx=[1], drivers={3: Wave(8)})
+    setup = simfile.SimSetup({0: MachineSetup(SMConfig(out_base=5, jmp_pin=9), [1])}, {3: Wave(8)})
     old = {"out_base": "2", "tx": "[1]", "drive3": "clock:8"}
     problems = simfile.apply_changes(setup, old, {"out_base": "2", "tx": "[7, 8]", "set_count": "oops"})
     assert setup.tx == [7, 8] and setup.drivers == {}  # edited; removed
@@ -985,3 +986,192 @@ def test_stepping_back_through_anything():
         for state, config, tx_pos, length in reversed(seen):
             assert s.step_back()
             assert (s.block.state, s.sm.config, s.sm.tx_pos, len(s.sm.trace)) == (state, config, tx_pos, length)
+
+
+# -- several state machines ------------------------------------------------------------------- #
+
+
+def load(src):
+    """A session for a source file, as the window makes it."""
+    res = assemble(src)
+    setup, problems = simfile.parse(res.sim_directives)
+    res = link(res, setup)
+    assert res.ok and not problems, (res.errors, problems)
+    s = Session(res.program)
+    s.load(setup.machines, res.machines)
+    s.load_inputs(setup.static_inputs, setup.drivers)
+    return s
+
+
+UARTS = """
+; @sim out_base=0 sideset_base=0 tx=[0x55, 0xC3]
+; @sim sm=2 program=rx in_base=0 autopush=true push_threshold=8 outputs_init=false
+.program tx
+.side_set 1 opt
+    pull       side 1 [7]
+    set x, 7   side 0 [7]
+bitloop:
+    out pins, 1
+    jmp x-- bitloop   [6]
+.program rx
+    wait 1 pin 0
+    wait 0 pin 0
+    set x, 7 [10]
+bitloop:
+    in pins, 1
+    jmp x-- bitloop [6]
+"""
+
+
+def test_two_state_machines_with_their_own_programs():
+    s = load(UARTS)
+    a, b = s.machines
+    assert (a.number, b.number, a.program.offset, b.program.offset) == (0, 2, 0, 4)
+    s.run_cycles(200)
+    assert [v >> 24 for _, v in b.rx_log] == [0x55, 0xC3] and not a.rx_log
+    assert len(a.trace) == len(b.trace) == 200
+    assert {t.pc for t in b.trace} == {4, 5, 6, 7, 8} and b.entry_text(b.trace[-1]) == "wait 0 pin 0"
+    states = (a.state, b.state)
+    s.run_cycles(20)
+    for _ in range(20):
+        s.step_back()
+    assert (a.state, b.state) == states
+    s.selected = 2
+    assert s.sm is b
+    while s.clock:
+        s.step_back()
+    assert not b.rx_log and not b.trace
+
+
+def test_state_machines_share_a_program_and_the_irq_flags():
+    s = load("; @sim set_base=0\n; @sim sm=1 set_base=1\n"
+             "irq 4 rel\nwait 1 irq 4 rel\nset pins, 1\nself: jmp self\n")
+    assert len(s.memory) == 4 and s.machines[0].program is s.machines[1].program
+    s.run_cycles(6)
+    assert s.pin_view()[0] == 3 and s.irq_flags == 0
+    assert [t.irq for t in s.machines[0].trace[:2]] == [0x30, 0]
+
+
+def test_start_pc_counts_from_the_start_of_the_program():
+    s = load("; @sim start_pc=1\n.program a\n.origin 5\nset x, 1\nset x, 2\n")
+    s.step()
+    assert s.sm.trace[0].pc == 6 and s.sm.state.x_register == 2
+
+
+def test_halts_name_the_state_machine_and_also_occur_between_programs():
+    s = load("; @sim sm=1 program=b\n.program a\nself: jmp self\n.program b\n.origin 3\nset x, 2\nmov pc, x\n")
+    assert s.run_cycles(10) == "halted"
+    assert s.halted == "SM1: PC 2 is outside the program (3..4)" and s.clock == 2
+    s = load("; @sim sm=1 program=b\n.program a\nself: jmp self\n.program b\n.origin 3\nset x, 0\nmov pc, x\n")
+    assert s.run_cycles(10) == "done"  # into the other program
+    assert s.machines[1].current_instruction().text == "jmp 0"
+
+
+def test_settings_of_one_state_machine_and_those_for_all():
+    s = load("; @sim sm=1 set_base=3\nset pins, 1\nset pins, 0\n")
+    s.run_cycles(3)
+    a, b = s.machines
+    b.configure(replace(b.config, set_base=5, sync_bypass=2))
+    assert (a.config.set_base, a.config.sync_bypass, b.config.set_base) == (0, 2, 5)
+    s.step()
+    s.step_back()
+    s.step_back()
+    assert (a.config.sync_bypass, b.config.sync_bypass, b.config.set_base) == (0, 0, 3)
+    b.set_running(False)
+    s.step()
+    assert (a.trace[-1].idle, b.trace[-1].idle) == ("", "stopped")
+
+
+def test_a_setting_at_the_start_keeps_the_others_stopped():
+    s = load("; @sim sm=1\nnop\n")
+    s.machines[0].set_running(False)
+    s.machines[1].configure(replace(s.machines[1].config, in_base=1))
+    assert [m.enabled for m in s.machines] == [False, True]
+
+
+def test_breakpoint_of_any_state_machine():
+    s = load("; @sim sm=1 program=b\n.program a\nself: jmp self\n.program b\nnop [3]\nnop\n")
+    assert s.run_cycles(20, {2}) == "breakpoint" and s.clock == 4
+
+
+def test_loading_keeps_what_a_state_machine_was_told():
+    s = load("; @sim sm=1\nnop\n")
+    s.machines[1].auto_feed = False
+    one = s.machines[1]
+    s.selected = 1
+    s.load({n: m.setup() for n, m in ((m.number, m) for m in s.machines)}, {m.number: m.program for m in s.machines})
+    assert s.machines[1] is one and not one.auto_feed and s.sm is one
+    s.load({0: MachineSetup()}, {0: one.program})
+    assert len(s.machines) == 1 and s.selected == 0
+
+
+def test_link_reports_what_is_missing_or_unused():
+    def diagnostics(src):
+        res = assemble(src)
+        res = link(res, simfile.parse(res.sim_directives)[0])
+        return res, [(d.severity, d.line) for d in res.diagnostics]
+
+    src = ".program a\nnop\n.program b\nbogus\n"
+    res, found = diagnostics(src)
+    assert res.ok and found == [("warning", 3), ("warning", 4)] and len(res.program) == 1
+    res, found = diagnostics("; @sim sm=1 program=b\n" + src)
+    assert not res.ok and found == [("error", 5)] and [len(p) for p in res.machines.values()] == [1, 0]
+    res, found = diagnostics("; @sim sm=1 program=c\n.program a\nnop\n")
+    assert not res.ok and "no program 'c'" in res.errors[0].message
+    res, found = diagnostics("; @sim program=b\n.program a\nbogus\n.program b\nnop\nnop\n")
+    assert res.ok and len(res.program) == 2
+    many = "nop\n" * 17
+    res, found = diagnostics(f"; @sim sm=1 program=b\n.program a\n{many}.program b\n{many}")
+    assert not res.ok and "34 instructions" in res.errors[0].message
+    assert diagnostics("% c {\nnop")[0].errors
+
+
+def test_header_with_several_state_machines_round_trips():
+    header = ("; @sim out_base=2 sync_bypass=0x3\n; @sim tx=[0x1] inputs=0x8 drive4=clock:8\n"
+              "; @sim sm=1 program=b in_base=4\n; @sim sm=1 tx=[0x5, 0x6]\n; @sim sm=3")
+    setup, problems = simfile.parse(assemble(header + "\nnop").sim_directives)
+    assert not problems and simfile.format_header(setup) == header
+    assert setup.machines[1].tx == [5, 6] and setup.machines[3].config.sync_bypass == 3
+    assert simfile.replace_header(header + "\nnop\n", "") == "nop\n"
+
+
+def test_problems_in_lines_for_other_state_machines():
+    problems = simfile.parse({"4.sm": "4", "4.tx": "[1]", "1.sm": "1", "1.inputs": "1", "1.status_n": "99", "1.x": "1"})[1]
+    assert [p.split(":")[0] for p in problems] == [
+        "@sim sm=4", "@sim sm=1 inputs=1", "@sim sm=1 status_n=99", "@sim sm=1"
+    ]
+
+
+def test_apply_changes_adds_and_removes_state_machines():
+    setup = simfile.SimSetup()
+    simfile.apply_changes(setup, {}, {"1.sm": "1", "1.program": "b", "sync_bypass": "4"})
+    assert setup.machines[1].program == "b" and setup.machines[1].config.sync_bypass == 4
+    simfile.apply_changes(setup, {"1.sm": "1", "1.program": "b", "sync_bypass": "4"}, {"1.sm": "1"})
+    assert setup.machines[1] == MachineSetup()
+    simfile.apply_changes(setup, {"1.sm": "1", "1.tx": "[1]"}, {})
+    assert list(setup.machines) == [0]
+
+
+def test_controls_reach_the_state_machine_they_are_for():
+    s = load("; @sim sm=1 tx=[5]\npull\nset x, 1\nself: jmp self\n")
+    a, b = s.machines
+    s.run_cycles(4)
+    assert (a.state.program_counter, b.state.program_counter) == (0, 2)
+    assert b.state.output_shift_register.contents == 5
+    b.execute(assemble_instruction("set y, 3", b.program))
+    s.step()
+    assert (a.state.y_register, b.state.y_register) == (0, 3)
+    b.set_running(False)
+    assert (a.enabled, b.enabled) == (True, False)
+    a.push_tx(9)
+    s.step()
+    assert a.state.output_shift_register.contents == 9 and b.state.output_shift_register.contents == 5
+
+
+def test_a_setting_changed_in_a_run_is_for_one_state_machine():
+    s = load("; @sim set_base=0\n; @sim sm=1 set_base=3\nset pins, 0\nset pins, 1\n")
+    s.run_cycles(3)
+    b = s.machines[1]
+    b.configure(replace(b.config, set_base=5))
+    s.step()
+    assert s.block.state.output_values == 1 << 0 | 1 << 5

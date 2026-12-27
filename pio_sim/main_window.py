@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import sys
 import time
-from dataclasses import replace
 from html import escape
 from typing import Dict, List, Optional
 
@@ -38,9 +37,10 @@ from PySide6.QtWidgets import (
 from . import simfile, theme as T
 from .dialogs import ClockDialog, PatternDialog
 from .editor import CodeEditor
-from .engine import STARTUP_SETTINGS, Pattern, Session, SMConfig, Wave, rotate_right
+from .engine import STARTUP_SETTINGS, Machine, Pattern, Session, SMConfig, Wave, rotate_right
 from .examples import DEFAULT_EXAMPLE, EXAMPLES
-from .pioasm import AsmError, Program, assemble, assemble_instruction
+from .loader import link
+from .pioasm import AsmError, assemble, assemble_instruction
 from .tables import ListingTable, TraceView
 from .waveform import WaveformView
 from .widgets import Card, ConfigPanel, FifoView, IrqFlags, PinGrid, RegistersCard, dim_label, mono_label
@@ -99,7 +99,6 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("PIO Simulator")
         self.resize(1600, 960)
         self.path: Optional[str] = None
-        self.setup = simfile.SimSetup()
         self._loading = False
         self._running = False
         self._budget = 0.0
@@ -464,68 +463,59 @@ class MainWindow(QMainWindow):
         self._apply_result(assemble(self.editor.toPlainText()), load_sim=False)
 
     def _apply_result(self, res, load_sim: bool):
-        self._last_res = res
+        s = self.session
         if load_sim:
             # A file's settings apply even if its code has errors. Otherwise the previous file's
             # settings would still be in force and the next Save would write them into this one.
             setup, self._sim_problems = simfile.parse(res.sim_directives)
-            self._sim_directives = dict(res.sim_directives)
-            self.setup = setup
-            self._use_setup(setup)
-            self._lock_queue_edit(setup.tx)
-            self.session.set_program(res.program if res.ok else Program())
+            old = None
+        else:
+            # Only what was just edited, so that this does not undo changes made in the window
+            old, setup = self._current_setup(), self._current_setup()
+            self._sim_problems = simfile.apply_changes(setup, self._sim_directives, res.sim_directives)
+        self._sim_directives = dict(res.sim_directives)
+        self._last_res = res = link(res, setup)
+
+        chosen = {n: m.program for n, m in setup.machines.items()}
+        if old is None or chosen != {n: m.program for n, m in old.machines.items()} or (
+            res.ok and not s.same_code(res.machines)
+        ):
+            s.load(setup.machines, res.machines)
+            if old is None or not self._same_inputs(old, setup):
+                s.load_inputs(setup.static_inputs, setup.drivers)
             self._reset_views()
         else:
-            setup_changed = self._apply_sim_edits(res.sim_directives)
-            if res.ok and not self._same_code(res.program):
-                self.session.set_program(res.program)
-                self._reset_views()
+            if res.ok:
+                s.update_text(res.machines)
+            if self._same_inputs(old, setup):
+                for m in s.machines:
+                    if setup.machines[m.number].config != m.config:
+                        self._configure(setup.machines[m.number].config, m)
             else:
-                if res.ok:
-                    self.session.sm.program = res.program
-                if setup_changed:
-                    self.session.reset()
-                    self._reset_views()
+                for m in s.machines:
+                    m.config = setup.machines[m.number].config
+                s.load_inputs(setup.static_inputs, setup.drivers)
+                s.reset()
+                self._reset_views()
+            for m in s.machines:
+                m.tx_queue = setup.machines[m.number].tx
+        self.config.load(s.sm.config)
+        if old is None or s.sm.tx_queue != old.machines[s.selected].tx:
+            self._lock_queue_edit(s.sm.tx_queue)
+
         if res.ok or load_sim:
-            prog = self.session.sm.program
-            self.listing.load(prog)
-            self.editor.set_valid_lines(prog.line_to_addr().keys())
-            self.editor.set_addr_map({i.line: i.addr for i in prog.instructions})
+            self.listing.load(s.sm.program)
+            lines = {i.line: a for a, i in s.memory.items()}
+            self.editor.set_valid_lines(lines.keys())
+            self.editor.set_addr_map(lines)
             self._breakpoints_changed()
         self._update_problems()
         self._set_controls_enabled(res.ok)
         self._refresh()
 
-    def _same_code(self, prog: Program) -> bool:
-        cur = self.session.sm.program
-        return (
-            cur.opcodes == prog.opcodes
-            and (cur.wrap_target, cur.wrap_top) == (prog.wrap_target, prog.wrap_top)
-            and cur.side_set == prog.side_set
-        )
-
-    def _use_setup(self, setup: simfile.SimSetup):
-        self.session.sm.config = setup.config
-        self.session.load_inputs(setup.static_inputs, setup.drivers)
-        self.config.load(setup.config)
-
-    def _apply_sim_edits(self, directives: Dict[str, str]) -> bool:
-        """Apply ``@sim`` settings just edited in the source. Returns True if they change the
-        inputs, in which case the caller resets the simulation."""
-        old, self._sim_directives = self._sim_directives, dict(directives)
-        before, after = self._current_setup(), self._current_setup()
-        self._sim_problems = simfile.apply_changes(after, old, directives)
-        if after.tx != before.tx:
-            self._lock_queue_edit(after.tx)
-            after.tx = before.tx
-        if after == before:
-            return False
-        if replace(after, config=before.config) == before:  # only the state machine's settings
-            self._configure(after.config)
-            self.config.load(after.config)
-            return False
-        self._use_setup(after)
-        return True
+    @staticmethod
+    def _same_inputs(a: simfile.SimSetup, b: simfile.SimSetup) -> bool:
+        return (a.static_inputs, a.drivers) == (b.static_inputs, b.drivers)
 
     def _reset_views(self):
         self.wave.reset(self._mapped_mask())
@@ -534,7 +524,10 @@ class MainWindow(QMainWindow):
         self.trace.model_.sync()
 
     def _mapped_mask(self) -> int:
-        return self.session.sm.output_pins()
+        mask = 0
+        for m in self.session.machines:
+            mask |= m.output_pins()
+        return mask
 
     def _update_problems(self):
         res = self._last_res
@@ -543,7 +536,9 @@ class MainWindow(QMainWindow):
         items = [(d.line, d.severity, d.message) for d in res.diagnostics]
         items += [(0, "warning", m) for m in self._sim_problems]
         if res.ok:
-            items += [(ln, "warning", m) for ln, m in self.session.sm.config_warnings()]
+            for m in self.session.machines:
+                who = f"SM{m.number}: " if len(self.session.machines) > 1 else ""
+                items += [(ln, "warning", who + msg) for ln, msg in m.config_warnings()]
         for line, sev, msg in items:
             if line:
                 diag[line] = "error" if sev == "error" or diag.get(line) == "error" else "warning"
@@ -558,7 +553,7 @@ class MainWindow(QMainWindow):
         self.editor.set_diagnostics(diag)
         n_err = len(res.errors)
         if res.ok:
-            self.asm_chip.set(f"{len(res.program)} instr · assembled", "ok")
+            self.asm_chip.set(f"{len(self.session.memory)} instr · assembled", "ok")
         else:
             self.asm_chip.set(f"{n_err} error{'s' if n_err != 1 else ''}", "err")
 
@@ -627,8 +622,8 @@ class MainWindow(QMainWindow):
             if reason == "halted":
                 self.status_msg.setText(s.halted or "")
             elif reason == "breakpoint":
-                ins = s.sm.current_instruction()
-                self.status_msg.setText(f"Breakpoint at line {ins.line if ins else '?'}")
+                line = min(self._at_breakpoint(), default="?")
+                self.status_msg.setText(f"Breakpoint at line {line}")
             elif reason == "done":
                 self.status_msg.setText(f"Ran to clock {s.clock}")
         self._refresh()
@@ -637,16 +632,23 @@ class MainWindow(QMainWindow):
         s = self.session
         if self._stop_clock is not None and s.clock >= self._stop_clock:
             return "done"
-        pc = s.sm.state.program_counter
-        if not self._skip_bp_once and s.sm.reaches(self._bp_addrs):
-            # Stop on reaching the instruction, not again on every cycle it spends stalled.
-            last = s.sm.trace[-1] if s.sm.trace else None
-            if not (last and last.stalled and last.pc == pc):
-                return "breakpoint"
+        if self._bp_addrs and not self._skip_bp_once and self._at_breakpoint():
+            return "breakpoint"
         self._skip_bp_once = False
         if not s.step():
             return "halted"
         return None
+
+    def _at_breakpoint(self) -> List[int]:
+        """Lines of the breakpoints that a state machine has just reached. This leaves out those where
+        it is stalled, so that a run stops on reaching an instruction and not again on every cycle."""
+        lines = []
+        for m in self.session.machines:
+            pc = m.state.program_counter
+            last = m.trace[-1] if m.trace else None
+            if m.reaches(self._bp_addrs) and not (last and last.stalled and last.pc == pc):
+                lines.append(self.session.memory[pc].line)
+        return lines
 
     def _step_once(self):
         self._stop()
@@ -694,7 +696,7 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- breakpoints --
     def _breakpoints_changed(self):
-        l2a = self.session.sm.program.line_to_addr()
+        l2a = {i.line: a for a, i in self.session.memory.items()}
         self._bp_addrs = {l2a[l] for l in self.editor.breakpoint_lines if l in l2a}
 
     def _toggle_bp_at_cursor(self):
@@ -715,11 +717,12 @@ class MainWindow(QMainWindow):
             self._update_problems()
         self._refresh()
 
-    def _configure(self, config: SMConfig):
+    def _configure(self, config: SMConfig, machine: Optional[Machine] = None):
         """Change the settings, from the current cycle on if the program has run."""
         s = self.session
-        at_start, old = s.clock == 0, s.sm.config
-        s.sm.configure(config)
+        machine = machine or s.sm
+        at_start, old = s.clock == 0, machine.config
+        machine.configure(config)
         if at_start:
             self._reset_views()
             return
@@ -791,7 +794,6 @@ class MainWindow(QMainWindow):
         self.tx_queue_edit.setStyleSheet("" if ok else f"border-color: {T.RED};")
         if ok:
             self.session.sm.tx_queue = words
-            self.setup.tx = words
         self._refresh_queue_label()
         self._update_title()
 
@@ -824,7 +826,6 @@ class MainWindow(QMainWindow):
             self.status_msg.setText(f"GPIO{pin} is driven by a clock/pattern — right-click to stop driving it")
             return
         self.session.toggle_input(pin)
-        self.setup.static_inputs = self.session.input_levels
         self._refresh()
 
     def _drive_requested(self, pin: int, kind: str):
@@ -835,8 +836,6 @@ class MainWindow(QMainWindow):
             dlg = (ClockDialog if kind == "clock" else PatternDialog)(pin, s.drivers.get(pin), self)
             if dlg.exec():
                 s.set_driver(pin, dlg.result_driver())
-        self.setup.drivers = dict(s.drivers)
-        self.setup.static_inputs = s.input_levels
         self._refresh()
 
     # -------------------------------------------------------------------- files --
@@ -874,7 +873,7 @@ class MainWindow(QMainWindow):
 
     def _current_setup(self) -> simfile.SimSetup:
         s = self.session
-        return simfile.SimSetup(replace(s.sm.config), list(s.sm.tx_queue), dict(s.drivers), s.input_levels)
+        return simfile.SimSetup({m.number: m.setup() for m in s.machines}, dict(s.drivers), s.input_levels)
 
     def _save(self, as_new: bool = False):
         path = self.path
